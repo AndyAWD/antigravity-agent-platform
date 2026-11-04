@@ -1,4 +1,5 @@
 import { execSync } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -7,6 +8,57 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLOUD_FUNCTION_DIR = path.resolve(__dirname, '../../../cloud-function');
+
+// 參與原始碼雜湊的檔案（順序須與 deploy.sh / deploy.ps1 一致）
+const SOURCE_HASH_FILES = ['index.js', 'package.json'];
+
+/**
+ * 計算 Cloud Run 函式原始碼雜湊 (SHA-256 前 12 碼)，部署時寫入 SOURCE_HASH 環境變數，
+ * 用以判斷雲端版本是否與本地程式碼一致
+ */
+export function computeSourceHash(dir = CLOUD_FUNCTION_DIR) {
+  const hash = crypto.createHash('sha256');
+  for (const file of SOURCE_HASH_FILES) {
+    hash.update(fs.readFileSync(path.join(dir, file)));
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+/**
+ * 讀取已部署函式之狀態、環境變數與執行服務帳戶；函式不存在時回傳 null
+ */
+function describeDeployedFunction(gcloud, functionName, region, controlProjectId) {
+  try {
+    const raw = execSync(
+      `${gcloud} functions describe ${functionName} --gen2 --region=${region} --project=${controlProjectId} --format=json`,
+      { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }
+    );
+    const desc = JSON.parse(raw);
+    return {
+      state: desc?.state || '',
+      env: desc?.serviceConfig?.environmentVariables || {},
+      serviceAccount: desc?.serviceConfig?.serviceAccountEmail || ''
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * 執行 IAM 綁定指令；失敗時輸出 gcloud 錯誤訊息並回傳 false（不得靜默忽略）
+ */
+function runIamBinding(cmd, description) {
+  try {
+    execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    console.log(`✅ ${description}`);
+    return true;
+  } catch (err) {
+    const stderr = (err.stderr || '').toString().trim();
+    console.error(`❌ 失敗：${description}`);
+    if (stderr) console.error(stderr.split('\n').slice(-5).join('\n'));
+    return false;
+  }
+}
 
 /**
  * 尋找跨平台 gcloud 執行檔路徑
@@ -119,6 +171,23 @@ export function setupKillSwitch({
 
   // 若為 --dry-run-test 模式，發送測試演練訊息至 Pub/Sub 驗證管線 (使用雙引號轉義相容 Windows cmd 與 POSIX sh)
   if (dryRunTest) {
+    // 舊版函式不認得 dryRun 欄位，會把測試訊息當成真實警示而直接拔除帳單；必須先確認雲端版本與本地一致
+    const deployed = describeDeployedFunction(gcloud, functionName, region, controlProjectId);
+    if (!deployed) {
+      console.error(`❌ 找不到已部署之函式 ${functionName}（專案 ${controlProjectId}，區域 ${region}），請先完成部署。`);
+      process.exitCode = 1;
+      return false;
+    }
+    const localHash = computeSourceHash();
+    if (deployed.env.SOURCE_HASH !== localHash) {
+      console.error(
+        `❌ 已中止演練：雲端函式版本 (SOURCE_HASH=${deployed.env.SOURCE_HASH || '未設定'}) 與本地程式碼 (${localHash}) 不一致。`
+      );
+      console.error('   舊版函式可能不支援 dryRun，測試訊息會被當成真實警示而實際拔除帳單。');
+      console.error('💡 請先以 --redeploy-function 重新部署後再執行演練。');
+      process.exitCode = 1;
+      return false;
+    }
     console.log(`🧪 正在發送安全演練 (Dry-Run) 測試訊息至 projects/${controlProjectId}/topics/${topicName} ...`);
     try {
       const payload = JSON.stringify({ dryRun: true, targetProjectId });
@@ -234,31 +303,43 @@ export function setupKillSwitch({
     execSync(`${gcloud} pubsub topics create ${topicName} --project=${controlProjectId}`, { stdio: 'inherit', windowsHide: true });
   }
 
-  try {
-    execSync(
-      `${gcloud} pubsub topics add-iam-policy-binding ${topicName} --project=${controlProjectId} --member="serviceAccount:billing-budget-alert@system.gserviceaccount.com" --role="roles/pubsub.publisher" --quiet`,
-      { stdio: 'ignore', windowsHide: true }
-    );
-  } catch (e) {}
+  // 預算通知服務代理必須能發布至主題，否則預算觸發時 Pub/Sub 訊息送不出去，熔斷函式永遠不會執行
+  const publisherOk = runIamBinding(
+    `${gcloud} pubsub topics add-iam-policy-binding ${topicName} --project=${controlProjectId} --member="serviceAccount:billing-budget-alert@system.gserviceaccount.com" --role="roles/pubsub.publisher" --quiet`,
+    `授予 billing-budget-alert@system.gserviceaccount.com 主題 (${topicName}) roles/pubsub.publisher`
+  );
+  if (!publisherOk) {
+    console.error('❌ 預算通知無法發布至 Pub/Sub 主題，熔斷將無法觸發，已中止設定。');
+    console.error('💡 請確認執行者具備控制專案 Owner (或 Pub/Sub Admin) 權限後重新執行。');
+    process.exitCode = 1;
+    return false;
+  }
 
-  // 7. 檢查並確保自動熔斷 Cloud Run 函式 (billing-kill-switch-fn) 已部署
-  let runtimeSa = '';
+  // 7. 檢查並確保自動熔斷 Cloud Run 函式 (billing-kill-switch-fn) 已部署且為最新版本
+  //    無論是否跳過部署，都先讀取線上函式的實際執行服務帳戶，避免權限授予到錯誤的身分
+  const deployed = describeDeployedFunction(gcloud, functionName, region, controlProjectId);
+  let runtimeSa = deployed?.serviceAccount || '';
+  if (skipFunctionDeploy && deployed && deployed.env.TARGET_PROJECT_ID !== targetProjectId) {
+    console.warn(
+      `⚠️ 已跳過函式部署，但線上函式的保護目標 (${deployed.env.TARGET_PROJECT_ID || '未設定'}) 與本次目標專案 (${targetProjectId}) 不同。`
+    );
+  }
   if (!skipFunctionDeploy && fs.existsSync(path.join(CLOUD_FUNCTION_DIR, 'index.js'))) {
+    const localHash = computeSourceHash();
     let functionReady = false;
     if (!redeployFunction) {
-      try {
-        const fnDescRaw = execSync(
-          `${gcloud} functions describe ${functionName} --gen2 --region=${region} --project=${controlProjectId} --format=json`,
-          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }
-        );
-        const fnDesc = JSON.parse(fnDescRaw);
-        const envTarget = fnDesc?.serviceConfig?.environmentVariables?.TARGET_PROJECT_ID;
-        runtimeSa = fnDesc?.serviceConfig?.serviceAccountEmail || '';
-        if (fnDesc?.state === 'ACTIVE' && envTarget === targetProjectId) {
+      if (deployed) {
+        const sameTarget = deployed.env.TARGET_PROJECT_ID === targetProjectId;
+        const sameSource = deployed.env.SOURCE_HASH === localHash;
+        if (deployed.state === 'ACTIVE' && sameTarget && sameSource) {
           functionReady = true;
-          console.log(`✅ 偵測到自動熔斷 Cloud Run 函式 (${functionName}) 已就緒 (保護目標: ${targetProjectId})。`);
+          console.log(`✅ 偵測到自動熔斷 Cloud Run 函式 (${functionName}) 已就緒且為最新版本 (保護目標: ${targetProjectId}, SOURCE_HASH=${localHash})。`);
+        } else if (deployed.state === 'ACTIVE' && sameTarget && !sameSource) {
+          console.log(
+            `🔄 雲端函式版本 (SOURCE_HASH=${deployed.env.SOURCE_HASH || '未設定'}) 與本地程式碼 (${localHash}) 不一致，將重新部署。`
+          );
         }
-      } catch (e) {}
+      }
     }
 
     if (!functionReady) {
@@ -274,7 +355,7 @@ export function setupKillSwitch({
           '--entry-point=stopBilling',
           `--trigger-topic=${topicName}`,
           `--project=${controlProjectId}`,
-          `--set-env-vars="TARGET_PROJECT_ID=${targetProjectId},KILL_SWITCH_THRESHOLD=0.9"`,
+          `--set-env-vars="TARGET_PROJECT_ID=${targetProjectId},KILL_SWITCH_THRESHOLD=0.9,SOURCE_HASH=${localHash}"`,
           '--quiet'
         ].join(' '),
         { stdio: 'inherit', windowsHide: true }
@@ -289,51 +370,113 @@ export function setupKillSwitch({
   }
 
   // 8. 確保 Cloud Run 執行服務帳戶具備解除目標專案帳單的 IAM 權限
+  //    依 Cloud Billing 文件，解除帳單需同時具備：
+  //    - 目標專案：Project Billing Manager + Project Browser
+  //    - 帳單帳戶：Billing Account Viewer (或 Administrator)
+  //    任一項失敗即中止，避免建立出「會觸發卻拔不掉帳單」的熔斷預算
+  let targetProjectNumber = '';
   try {
+    targetProjectNumber = execSync(`${gcloud} projects describe ${targetProjectId} --format="value(projectNumber)"`, {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true
+    }).trim();
     if (!runtimeSa) {
-      const projNum = execSync(`${gcloud} projects describe ${controlProjectId} --format="value(projectNumber)"`, {
+      const controlProjectNumber = execSync(`${gcloud} projects describe ${controlProjectId} --format="value(projectNumber)"`, {
         encoding: 'utf8',
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true
       }).trim();
-      if (projNum) {
-        runtimeSa = `${projNum}-compute@developer.gserviceaccount.com`;
+      if (controlProjectNumber) {
+        runtimeSa = `${controlProjectNumber}-compute@developer.gserviceaccount.com`;
       }
     }
-    if (runtimeSa) {
-      execSync(
-        `${gcloud} projects add-iam-policy-binding ${targetProjectId} --member="serviceAccount:${runtimeSa}" --role="roles/billing.projectManager" --condition=None --quiet`,
-        { stdio: 'ignore', windowsHide: true }
-      );
-      execSync(
-        `${gcloud} billing accounts add-iam-policy-binding ${billingAccountId} --member="serviceAccount:${runtimeSa}" --role="roles/billing.admin" --quiet`,
-        { stdio: 'ignore', windowsHide: true }
-      );
-      console.log(`✅ 已確認服務帳戶 (${runtimeSa}) 具備解除專案 (${targetProjectId}) 帳單之 IAM 權限。`);
-    }
-  } catch (e) {
-    console.warn(`⚠️ 警告：設定服務帳戶 (${runtimeSa}) 之帳單解綁 IAM 權限時發生例外，請確認您擁有目標專案之 Owner 或 Project IAM Admin 權限。`);
+  } catch (e) {}
+
+  if (!runtimeSa || !targetProjectNumber) {
+    console.error('❌ 無法取得函式執行服務帳戶或目標專案編號，已中止設定。');
+    process.exitCode = 1;
+    return false;
   }
 
-  // 9. 檢查是否已有綁定相同 Pub/Sub 主題或同名系列的熔斷預算，若有則更新，若無則新建
+  const member = `serviceAccount:${runtimeSa}`;
+  const iamOk = [
+    runIamBinding(
+      `${gcloud} projects add-iam-policy-binding ${targetProjectId} --member="${member}" --role="roles/billing.projectManager" --condition=None --quiet`,
+      `授予 ${runtimeSa} 目標專案 (${targetProjectId}) roles/billing.projectManager`
+    ),
+    runIamBinding(
+      `${gcloud} projects add-iam-policy-binding ${targetProjectId} --member="${member}" --role="roles/browser" --condition=None --quiet`,
+      `授予 ${runtimeSa} 目標專案 (${targetProjectId}) roles/browser`
+    ),
+    runIamBinding(
+      `${gcloud} billing accounts add-iam-policy-binding ${billingAccountId} --billing-project=${controlProjectId} --member="${member}" --role="roles/billing.viewer" --quiet`,
+      `授予 ${runtimeSa} 帳單帳戶 (${billingAccountId}) roles/billing.viewer`
+    )
+  ].every(Boolean);
+
+  if (!iamOk) {
+    console.error('❌ 服務帳戶權限設定未完成，熔斷函式將無法拔除帳單 (PERMISSION_DENIED)，已中止建立預算。');
+    console.error('💡 請確認執行者具備目標專案 Owner (或 Project IAM Admin) 及帳單帳戶 Billing Account Administrator 權限後重新執行。');
+    process.exitCode = 1;
+    return false;
+  }
+
+  // 9. 尋找串接本主題的既有熔斷預算，若有則更新，若無則新建
+  //    比對順序：(a) 主題相同且專案過濾為目標專案 → (b) 主題相同但未設專案過濾之舊版預算 (更新時補上過濾)
+  //    主題與函式名稱固定、函式只認 TARGET_PROJECT_ID，因此同一控制專案只支援保護單一目標專案；
+  //    若主題上已有指向其他專案的預算，中止以免覆蓋其他專案的防護
   const fullTopic = `projects/${controlProjectId}/topics/${topicName}`;
+  const targetFilter = `projects/${targetProjectNumber}`;
   const budgetDisplayName = `90% Credit Kill-Switch (${numericAmount} ${finalCurrency}, ${periodLabel})`.slice(0, 60);
 
   let existingBudgetName = '';
+  let budgets;
   try {
     const listOut = execSync(
       `${gcloud} billing budgets list --billing-account=${billingAccountId} --billing-project=${controlProjectId} --format=json --quiet`,
-      { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }
+      { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
     );
-    const budgets = JSON.parse(listOut || '[]');
-    const found = budgets.find((b) => {
-      const rule = b.notificationsRule || b.allUpdatesRule;
-      return (rule && rule.pubsubTopic === fullTopic) || (b.displayName && b.displayName.startsWith('90% Credit Kill-Switch'));
-    });
-    if (found && found.name) {
-      existingBudgetName = found.name.split('/').pop();
+    budgets = JSON.parse(listOut || '[]');
+  } catch (e) {
+    console.error('❌ 無法讀取帳單帳戶的既有預算，為避免重複建立熔斷預算，已中止設定。');
+    const stderr = (e.stderr || '').toString().trim();
+    if (stderr) console.error(stderr.split('\n').slice(-5).join('\n'));
+    process.exitCode = 1;
+    return false;
+  }
+
+  const onTopic = budgets.filter((b) => {
+    const rule = b.notificationsRule || b.allUpdatesRule;
+    return rule && rule.pubsubTopic === fullTopic;
+  });
+  const projectsOf = (b) => b?.budgetFilter?.projects || [];
+  const exact = onTopic.find((b) => {
+    const p = projectsOf(b);
+    return p.length === 1 && p[0] === targetFilter;
+  });
+  const legacy = onTopic.find((b) => projectsOf(b).length === 0);
+  const conflicting = onTopic.filter((b) => b !== exact && b !== legacy);
+
+  if (conflicting.length > 0) {
+    console.error(`❌ 主題 ${fullTopic} 已串接其他專案範圍的熔斷預算，本工具每個控制專案只支援保護單一目標專案：`);
+    for (const b of conflicting) {
+      console.error(`   - ${b.displayName || b.name} (專案過濾: ${projectsOf(b).join(', ')})`);
     }
-  } catch (e) {}
+    console.error('💡 請改用其他控制專案 (--control-project) 部署，或先刪除上述預算後重新執行。');
+    process.exitCode = 1;
+    return false;
+  }
+  if (exact && legacy) {
+    console.warn(
+      `⚠️ 主題上另有一筆未設專案過濾的舊版預算 (${legacy.displayName || legacy.name})，它會以整個帳單帳戶的花費觸發熔斷，請確認後手動刪除。`
+    );
+  }
+  const found = exact || legacy;
+  if (found && found.name) {
+    existingBudgetName = found.name.split('/').pop();
+    if (!exact) console.log(`ℹ️ 將更新舊版熔斷預算 (${found.displayName || existingBudgetName})，並補上專案過濾條件。`);
+  }
 
   try {
     if (existingBudgetName) {
@@ -345,7 +488,13 @@ export function setupKillSwitch({
         `--display-name="${budgetDisplayName}"`,
         `--budget-amount=${normalizedAmount}`,
         `--credit-types-treatment=exclude-all-credits`,
+        `--filter-projects=${targetFilter}`,
         periodFlag,
+        // 注意：gcloud update 說明文字寫 percent 為 0~100 整數，但實作與 create 相同，
+        // 直接寫入 API 欄位 thresholdPercent (1.0 為基準，0.9 = 90%)，不可改成 90
+        '--clear-threshold-rules',
+        '--add-threshold-rule=percent=0.9,basis=current-spend',
+        '--add-threshold-rule=percent=1.0,basis=current-spend',
         `--notifications-rule-pubsub-topic=${fullTopic}`,
         '--quiet'
       ].join(' ');
@@ -360,6 +509,7 @@ export function setupKillSwitch({
         `--display-name="${budgetDisplayName}"`,
         `--budget-amount=${normalizedAmount}`,
         `--credit-types-treatment=exclude-all-credits`,
+        `--filter-projects=${targetFilter}`,
         periodFlag,
         '--threshold-rule=percent=0.9,basis=current-spend',
         '--threshold-rule=percent=1.0,basis=current-spend',

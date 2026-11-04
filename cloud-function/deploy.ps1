@@ -54,9 +54,24 @@ gcloud pubsub topics add-iam-policy-binding $TopicName `
   --project=$ControlProjectId `
   --member="serviceAccount:billing-budget-alert@system.gserviceaccount.com" `
   --role="roles/pubsub.publisher" `
-  --quiet *> $null
+  --quiet > $null
+# 預算通知服務代理必須能發布至主題，否則預算觸發時熔斷函式永遠不會執行
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "❌ 無法授予 billing-budget-alert@system.gserviceaccount.com 主題發布權限，預算通知將無法觸發熔斷。" -ForegroundColor Red
+    Write-Host "💡 請確認您具備控制專案 Owner (或 Pub/Sub Admin) 權限後重新執行。" -ForegroundColor Yellow
+    exit 1
+}
+Write-Host "✅ 已授予預算通知服務代理主題 ($TopicName) roles/pubsub.publisher" -ForegroundColor Green
 
-Write-Host "🚀 [3/4] 正在部署自動熔斷 Cloud Run Function 至專案: $ControlProjectId (保護目標: $TargetProjectId)..." -ForegroundColor Cyan
+# 原始碼雜湊 (SHA-256 前 12 碼，檔案順序須與 setup-killswitch.mjs 的 SOURCE_HASH_FILES 一致)
+$HashBytes = [System.Collections.Generic.List[byte]]::new()
+foreach ($f in @("index.js", "package.json")) {
+    $HashBytes.AddRange([System.IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $f)))
+}
+$Sha = [System.Security.Cryptography.SHA256]::Create()
+$SourceHash = (($Sha.ComputeHash($HashBytes.ToArray()) | ForEach-Object { $_.ToString("x2") }) -join "").Substring(0, 12)
+
+Write-Host "🚀 [3/4] 正在部署自動熔斷 Cloud Run Function 至專案: $ControlProjectId (保護目標: $TargetProjectId, SOURCE_HASH=$SourceHash)..." -ForegroundColor Cyan
 gcloud functions deploy billing-kill-switch-fn `
   --gen2 `
   --runtime=nodejs22 `
@@ -65,7 +80,7 @@ gcloud functions deploy billing-kill-switch-fn `
   --entry-point=stopBilling `
   --trigger-topic=$TopicName `
   --project=$ControlProjectId `
-  --set-env-vars="TARGET_PROJECT_ID=$TargetProjectId,KILL_SWITCH_THRESHOLD=0.9" `
+  --set-env-vars="TARGET_PROJECT_ID=$TargetProjectId,KILL_SWITCH_THRESHOLD=0.9,SOURCE_HASH=$SourceHash" `
   --quiet
 
 if ($LASTEXITCODE -ne 0) {
@@ -82,19 +97,35 @@ if ([string]::IsNullOrWhiteSpace($RuntimeSa)) {
     $RuntimeSa = $RuntimeSa.Trim()
 }
 
-gcloud projects add-iam-policy-binding $TargetProjectId `
-  --member="serviceAccount:$RuntimeSa" `
-  --role="roles/billing.projectManager" `
-  --condition=None `
-  --quiet *> $null
+# 依 Cloud Billing 文件，解除帳單需同時具備：
+#   目標專案：Project Billing Manager + Project Browser
+#   帳單帳戶：Billing Account Viewer (或 Administrator)
+# 任一項失敗即中止並顯示 gcloud 錯誤，不得靜默忽略
+$IamFailed = $false
+
+gcloud projects add-iam-policy-binding $TargetProjectId --member="serviceAccount:$RuntimeSa" --role="roles/billing.projectManager" --condition=None --quiet > $null
+if ($LASTEXITCODE -eq 0) { Write-Host "  ✅ 目標專案 ($TargetProjectId) roles/billing.projectManager" -ForegroundColor Green }
+else { Write-Host "  ❌ 失敗：目標專案 ($TargetProjectId) roles/billing.projectManager" -ForegroundColor Red; $IamFailed = $true }
+
+gcloud projects add-iam-policy-binding $TargetProjectId --member="serviceAccount:$RuntimeSa" --role="roles/browser" --condition=None --quiet > $null
+if ($LASTEXITCODE -eq 0) { Write-Host "  ✅ 目標專案 ($TargetProjectId) roles/browser" -ForegroundColor Green }
+else { Write-Host "  ❌ 失敗：目標專案 ($TargetProjectId) roles/browser" -ForegroundColor Red; $IamFailed = $true }
 
 $BillingAccName = (gcloud billing projects describe $TargetProjectId --format="value(billingAccountName)" 2>$null)
-if ($BillingAccName) {
+if (-not $BillingAccName) {
+    Write-Host "  ❌ 無法取得目標專案 ($TargetProjectId) 綁定之帳單帳戶，無法授予帳單帳戶權限。" -ForegroundColor Red
+    $IamFailed = $true
+} else {
     $BillingAccId = $BillingAccName.Trim().Replace("billingAccounts/", "")
-    gcloud billing accounts add-iam-policy-binding $BillingAccId `
-      --member="serviceAccount:$RuntimeSa" `
-      --role="roles/billing.admin" `
-      --quiet *> $null
+    gcloud billing accounts add-iam-policy-binding $BillingAccId --billing-project=$ControlProjectId --member="serviceAccount:$RuntimeSa" --role="roles/billing.viewer" --quiet > $null
+    if ($LASTEXITCODE -eq 0) { Write-Host "  ✅ 帳單帳戶 ($BillingAccId) roles/billing.viewer" -ForegroundColor Green }
+    else { Write-Host "  ❌ 失敗：帳單帳戶 ($BillingAccId) roles/billing.viewer" -ForegroundColor Red; $IamFailed = $true }
+}
+
+if ($IamFailed) {
+    Write-Host "❌ 服務帳戶 ($RuntimeSa) 權限設定未完成，熔斷函式將無法拔除帳單 (PERMISSION_DENIED)。" -ForegroundColor Red
+    Write-Host "💡 請確認您具備目標專案 Owner (或 Project IAM Admin) 及帳單帳戶 Billing Account Administrator 權限後重新執行。" -ForegroundColor Yellow
+    exit 1
 }
 
 Write-Host "✅ Cloud Run Function (billing-kill-switch-fn) 部署完成，並已授權服務帳戶 ($RuntimeSa) 執行專案帳單解綁！" -ForegroundColor Green

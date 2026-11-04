@@ -51,10 +51,17 @@ export const stopBilling = async (event, context) => {
   const budgetData = parsePubSubPayload(event);
   console.log('Budget Alert Data:', JSON.stringify(budgetData));
 
-  const targetProjectId = budgetData.targetProjectId || DEFAULT_TARGET_PROJECT_ID;
+  // 解綁對象只採用部署時設定之環境變數，不接受訊息內容覆寫，
+  // 避免任何能發布至主題者指定其他專案拔除帳單
+  const targetProjectId = DEFAULT_TARGET_PROJECT_ID;
   if (!targetProjectId) {
-    console.error('[ERROR] TARGET_PROJECT_ID is not configured in environment variables or payload.');
+    console.error('[ERROR] TARGET_PROJECT_ID is not configured in environment variables.');
     return;
+  }
+  if (budgetData.targetProjectId && budgetData.targetProjectId !== targetProjectId) {
+    console.warn(
+      `[WARN] Ignoring payload targetProjectId (${budgetData.targetProjectId}); this function only protects ${targetProjectId}.`
+    );
   }
 
   const projectResourceName = `projects/${targetProjectId}`;
