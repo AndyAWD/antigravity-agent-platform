@@ -31,10 +31,18 @@
 * **獨立控制專案模式（進階選用）**：若您有多個開發專案，可傳入第二個參數（或 `--control-project=<CONTROL_PROJECT_ID>`），將 Pub/Sub 與 Cloud Run Function 集中部署於獨立控制專案中。
 
 ### 自動化 IAM 權限綁定（確保真能拔掉帳單）
-為避免常見的「收到通知卻因 `PERMISSION_DENIED` 拔不掉帳單」問題，本外掛部署腳本會自動完成三項關鍵授權：
-1. 授予預算通知服務代理 `billing-budget-alert@system.gserviceaccount.com` 對 `billing-kill-switch` 主題的 `roles/pubsub.publisher` 權限。
-2. 授予執行 Cloud Run 函式的預設服務帳戶（`<PROJECT_NUMBER>-compute@developer.gserviceaccount.com`）對目標專案的 `roles/billing.projectManager`（專案帳單管理員）權限。
-3. 若環境允許，同步授予該服務帳戶在帳單帳戶上的 `roles/billing.admin` 權限。
+為避免常見的「收到通知卻因 `PERMISSION_DENIED` 拔不掉帳單」問題，本外掛部署腳本會自動完成以下授權。依 Cloud Billing 文件，解除帳單必須**同時**具備專案端與帳單帳戶端權限，因此**任一項授權失敗都會中止部署並顯示 gcloud 錯誤**，不會靜默略過：
+1. 授予預算通知服務代理 `billing-budget-alert@system.gserviceaccount.com` 對 `billing-kill-switch` 主題的 `roles/pubsub.publisher` 權限（失敗時預算通知送不到主題，熔斷不會觸發）。
+2. 授予執行 Cloud Run 函式的服務帳戶（預設為 `<PROJECT_NUMBER>-compute@developer.gserviceaccount.com`）對目標專案的 `roles/billing.projectManager`（專案帳單管理員）與 `roles/browser`（專案瀏覽者）權限。
+3. 授予該服務帳戶在帳單帳戶上的 `roles/billing.viewer`（帳單帳戶檢視者）權限。
+
+執行者本身需具備目標專案 Owner（或 Project IAM Admin）及帳單帳戶 Billing Account Administrator 權限，才能完成上述授權。
+
+### 預算範圍與函式版本
+* **預算只涵蓋目標專案**：`setup-killswitch.mjs` 建立或更新預算時會加上 `--filter-projects=projects/<目標專案編號>`，確保觸發熔斷的花費與被拔除帳單的專案一致，不會因帳單帳戶下其他專案的花費而誤拔目標專案。未設專案過濾的舊版熔斷預算會被沿用並補上過濾條件。
+* **每個控制專案只保護一個目標專案**：主題與函式名稱固定，函式只認 `TARGET_PROJECT_ID`。若主題上已有指向其他專案的熔斷預算，腳本會中止而不覆蓋；要保護多個專案，請為每個目標專案使用不同的 `--control-project`。
+* **原始碼雜湊（`SOURCE_HASH`）**：部署時會將 `cloud-function/index.js` 與 `package.json` 的 SHA-256 前 12 碼寫入函式環境變數 `SOURCE_HASH`。`setup-killswitch.mjs` 偵測到雲端雜湊與本地不一致時會自動重新部署；`--dry-run-test` 在雜湊不一致時會拒絕執行，避免舊版函式把演練訊息當成真實警示而實際拔除帳單。
+* **解綁對象固定**：函式只會解除環境變數 `TARGET_PROJECT_ID` 指定之專案帳單，訊息內容中的 `targetProjectId` 會被忽略。
 
 ---
 

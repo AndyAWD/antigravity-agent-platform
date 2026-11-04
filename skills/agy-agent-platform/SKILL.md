@@ -129,7 +129,7 @@ node skills/agy-agent-platform/scripts/check-env.mjs
      - 若使用者點選「我還不清楚抵免額總額，請先指引我至 Google Cloud 控制台查詢」，請引導其前往 `https://console.cloud.google.com/billing` 查看「抵免額（Credits）」頁面加總可用餘額後，再次詢問確認。
 
 2. **部署 Cloud Run 熔斷函式並自動綁定 IAM 解綁權限**：
-   腳本會自動啟用所需之 Cloud Billing / Pub/Sub / Cloud Functions / Cloud Run API，建立 `billing-kill-switch` 主題，並自動為服務帳戶綁定 `roles/billing.projectManager` 與 `roles/billing.admin` 權限（預設直接使用當前 GCP 專案，無須額外建立第二個專案）：
+   腳本會自動啟用所需之 Cloud Billing / Pub/Sub / Cloud Functions / Cloud Run API，建立 `billing-kill-switch` 主題，並自動為服務帳戶綁定目標專案 `roles/billing.projectManager`、`roles/browser` 與帳單帳戶 `roles/billing.viewer` 權限；任一項授權失敗會中止並顯示錯誤，必須處理後重新執行，不可略過（預設直接使用當前 GCP 專案，無須額外建立第二個專案）：
    - Windows：
      ```powershell
      powershell -File "cloud-function/deploy.ps1" -TargetProjectId "<TARGET_PROJECT_ID>"
@@ -146,7 +146,7 @@ node skills/agy-agent-platform/scripts/check-env.mjs
    ```
 
 4. **執行安全演練測試（Dry-Run Verification）**：
-   發送一筆帶有 `{"dryRun": true}` 的測試訊息至 Pub/Sub，驗證 Cloud Run 函式與 Cloud Billing API 權限是否正常運作（不會實際拔除帳單）：
+   發送一筆帶有 `{"dryRun": true}` 的測試訊息至 Pub/Sub，驗證 Cloud Run 函式與 Cloud Billing API 權限是否正常運作（不會實際拔除帳單）。腳本會先比對雲端函式的 `SOURCE_HASH` 與本地程式碼；不一致時會拒絕演練，請先加上 `--redeploy-function` 重新部署：
    ```bash
    node skills/agy-agent-platform/scripts/setup-killswitch.mjs --dry-run-test
    ```
