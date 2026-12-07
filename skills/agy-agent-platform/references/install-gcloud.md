@@ -11,6 +11,13 @@
 node skills/agy-agent-platform/scripts/check-env.mjs
 ```
 
+### 預檢狀態與常見誤判排查
+* **`status` / `configAccessBlocked` / `networkBlocked`**：
+  - 若 `status` 為 `sandbox_or_permission_blocked`（`gcloudInstalled: true` 且 `configAccessBlocked: true`）：代表本機已安裝 `gcloud`，但當前執行環境（例如終端機沙盒）被禁止讀取設定目錄（`~/.config/gcloud/active_config`）。**切勿重新安裝 `gcloud`**，請改以非沙盒模式或於本機終端機執行。
+  - 若 `status` 為 `network_blocked`（`networkBlocked: true`）：代表 `gcloud` 已登入且已設定專案，但目前無網路連線，無法查詢帳單與函式狀態，請於有網路的環境重檢。
+* **⚠️ `gcloud` 錯誤訊息陷阱（`Operation not permitted` 與 `CLOUDSDK_PYTHON`）**：
+  - 當 `gcloud` 在沙盒或權限不足環境讀取 `~/.config/gcloud/active_config` 失敗時，Python 啟動器會在最上方印出一段泛用標題（`ERROR: gcloud failed to load... Please verify ... CLOUDSDK_PYTHON`），真正原因則在最底部的 `PermissionError: [Errno 1] Operation not permitted` / `NamedConfigFileAccessError`。`check-env.mjs` 與 `gcloud-utils.mjs` 已優先辨識權限錯誤，不會誤判為 Python 損壞或未安裝。
+
 ---
 
 ## 2. Windows 平台安裝與設定

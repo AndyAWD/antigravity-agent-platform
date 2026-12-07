@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md)
 
 `antigravity-agent-platform` is an official standard plugin for the Google Antigravity ecosystem, providing comprehensive support for the Antigravity Command-Line Interface (`agy`), the Antigravity Integrated Development Environment, and the Antigravity 2.0 Desktop Application.
 
-This plugin offers cross-platform (Windows & macOS) automated pre-check and installation guidance for the Google Cloud SDK (`gcloud`), streamlined configuration for Agent Platform and Gemini 4 Argon frontier reasoning models, and an automated 90% Credit Cloud Kill Switch (Plan A) to help prevent unexpected credit card charges.
+This plugin offers cross-platform (Windows & macOS) automated pre-check and installation guidance for the Google Cloud SDK (`gcloud`), streamlined configuration for Agent Platform cloud authentication, and a multi-project shared 90% Credit Cloud Kill Switch (Plan A) to help prevent unexpected credit card charges.
 
 > [!WARNING]
 > **Disclaimer & Billing Risk Warning**
@@ -21,12 +21,12 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
 ## Key Highlights
 
 - **Cross-Platform Intelligent Pre-Check & Installation**: Automatically identifies Windows and macOS environments, guiding automated installation through native package managers (`winget`, Homebrew) or official installers.
-- **`agy` CLI `/logout` GCP Project Switching & Keyless Auth**: Built for users switching `agy` CLI from consumer subscription login to a Google Cloud project via `/logout` (for example, using Google One AI Pro's $10/month GCP credits to access Gemini 4 Argon). Aligns `gcloud` and Application Default Credentials (ADC) without manual API key generation.
-- **One-Click Agent Platform & Gemini 4 Argon Enablement**: Enables `aiplatform.googleapis.com`, `cloudaicompanion.googleapis.com`, `generativelanguage.googleapis.com`, `agentregistry.googleapis.com`, and `geminicloudassist.googleapis.com` in one command, unlocking 1,048,576 input tokens and 32,768 output tokens with extended thinking.
-- **90% Credit Automated Cloud Kill Switch (End-to-End Deployment)**:
-  - Automatically detects your Cloud Billing Account's currency (`currencyCode`) and prompts you via `ask_question` to confirm your remaining credit amount and calculation window (`custom` / `--start-date` starting from today by default to exclude previously consumed historical credits, or `month` for monthly resets).
-  - Deploys Cloud Billing Budgets (`exclude-all-credits` to track gross spend before promotional credits are deducted), Cloud Pub/Sub, and the Cloud Run Function (`billing-kill-switch-fn` on Node.js 22 ES Modules), while **automatically binding the required IAM roles** (`roles/billing.projectManager` and `roles/billing.admin`) so the function has permission to unlink billing at 90%.
-  - Includes a `--dry-run-test` mode to safely verify Pub/Sub delivery and Cloud Billing API permissions without unlinking your project's billing account.
+- **`agy` CLI `/logout` GCP Project Switching & Keyless Auth**: Built for users switching `agy` CLI from consumer subscription login to a Google Cloud project via `/logout` (for example, using GCP promotional credits for Agent Platform models). Aligns `gcloud` and Application Default Credentials (ADC) without manual API key generation.
+- **One-Click Agent Platform API Enablement**: Enables `aiplatform.googleapis.com`, `cloudaicompanion.googleapis.com`, `generativelanguage.googleapis.com`, `agentregistry.googleapis.com`, and `geminicloudassist.googleapis.com` across your selected GCP project(s).
+- **90% Credit Automated Cloud Kill Switch (Multi-Project Shared Protection)**:
+  - Automatically discovers projects linked to the same Cloud Billing Account and detects the billing currency (`currencyCode`). Prompts you via multi-select `ask_question` to choose target project(s) and confirm your remaining credit amount and calculation window (`custom` / `--start-date` starting from today by default to exclude previously consumed historical credits, or `month` for monthly resets).
+  - Deploys a shared Cloud Billing Budget (`exclude-all-credits` to track gross spend before promotional credits are deducted, scoped with `--filter-projects`), Cloud Pub/Sub, and the Cloud Run Function (`billing-kill-switch-fn` on Node.js 22 ES Modules), while **automatically binding the required IAM roles** (`roles/billing.projectManager`, `roles/browser`, and `roles/billing.viewer`) across every protected project.
+  - Batch-unlinks billing for all protected projects when spend reaches 90% (unlinking the control project last if included). Includes a `--dry-run-test` mode to safely verify Pub/Sub delivery and Cloud Billing API permissions across all protected projects without unlinking billing.
 - **Official Standard Plugin Architecture**: Complies with the Antigravity `plugin.json` manifest specification, verified via `agy plugin validate` for reliable multi-machine distribution.
 
 ## How to Manage and Switch Plugins
@@ -68,10 +68,11 @@ antigravity-agent-platform/
 │       ├── SKILL.md
 │       ├── references/
 │       │   ├── install-gcloud.md
-│       │   ├── gemini4-setup.md
+│       │   ├── agent-platform-setup.md
 │       │   └── billing-guard.md
 │       └── scripts/
 │           ├── check-env.mjs
+│           ├── gcloud-utils.mjs
 │           ├── install-gcloud.mjs
 │           └── setup-killswitch.mjs
 ├── cloud-function/
@@ -92,14 +93,14 @@ antigravity-agent-platform/
 ```
 
 - **When to Use**:
-  - Switching `agy` CLI via `/logout` to a GCP project to access Gemini 4 Argon and deploying the 90% credit cloud kill switch protection.
+  - Switching `agy` CLI via `/logout` to a GCP project to use Agent Platform models and deploying single- or multi-project shared 90% credit cloud kill switch protection.
   - Setting up Antigravity on a new machine requiring Google Cloud SDK (`gcloud`) installation and API enablement.
 
 - **How It Works**:
-  1. **Cross-Platform Pre-Check**: Inspects operating system, `gcloud` installation path, active login session, ADC status, linked Billing Account, billing currency (`currencyCode`), and kill switch function status.
+  1. **Cross-Platform Pre-Check**: Inspects operating system, `gcloud` installation path, active login session, ADC status, linked Billing Account, billing currency (`currencyCode`), billing-linked projects, and kill switch protection status.
   2. **Intelligent Setup Guidance**: Automates `gcloud` installation if missing; launches browser authentication for account and credential binding if not logged in.
-  3. **Cloud API Enablement**: Enables Agent Platform, Vertex AI, and Cloud Billing Budgets APIs for the target project.
-  4. **Interactive Credit Confirmation & Cloud Kill Switch Deployment**: Uses `ask_question` (JSON format without misleading preset amount options) to prompt for your remaining credit amount and window (`custom` with `--start-date` from today or `month`), deploys the `billing-kill-switch-fn` Cloud Run Function, binds IAM roles (`roles/billing.projectManager` and `roles/billing.admin`), and links a 90% gross-spend budget alert (`exclude-all-credits`) to the Pub/Sub topic.
+  3. **Cloud API Enablement**: Enables Agent Platform, Vertex AI, and Cloud Billing Budgets APIs for all selected target projects.
+  4. **Multi-Select Target Projects & Cloud Kill Switch Deployment**: Uses multi-select `ask_question` (`is_multi_select: true`) to pick target GCP project(s) and prompts (without misleading preset amount options) for your remaining credit amount and window (`custom` with `--start-date` from today or `month`), deploys `billing-kill-switch-fn`, binds IAM roles (`roles/billing.projectManager`, `roles/browser`, and `roles/billing.viewer`) across all selected projects, and links a shared 90% gross-spend budget alert (`exclude-all-credits` + `--filter-projects`) to the Pub/Sub topic.
   5. **Dry-Run Verification & Model Connection Check**: Supports `--dry-run-test` to validate the pipeline safely and verifies project readiness across `agy` CLI, Antigravity 2.0 Desktop, and IDE.
 
 - **Arguments**:
