@@ -2,175 +2,347 @@ import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import {
+  checkPathAccess,
+  classifyGcloudError,
+  detectGcloud,
+  extractExecErrorOutput,
+  formatShellCmd,
+  summarizeGcloudError
+} from './gcloud-utils.mjs';
 
 /**
  * 跨平台環境預檢腳本 (Check Environment)
- * 檢查 gcloud、登入狀態、ADC 憑證、GCP 專案與帳單狀態
+ * 檢查 gcloud、沙盒/權限狀態、網路連線、登入狀態、ADC 憑證、GCP 專案與帳單狀態
  */
-export function checkEnv({ targetProject = '' } = {}) {
-  const platform = os.platform(); // 'win32', 'darwin', 'linux'
+export function checkEnv({ targetProject = '', deps = {} } = {}) {
+  const platform = deps.platform ?? os.platform(); // 'win32', 'darwin', 'linux'
+  const env = deps.env ?? process.env;
+  const homedir = deps.homedir ?? os.homedir();
+  const fsImpl = deps.fsImpl ?? fs;
+  const execSyncImpl = deps.execSyncImpl ?? execSync;
+
   const isWin = platform === 'win32';
   const isMac = platform === 'darwin';
+  const pathMod = isWin ? path.win32 : path.posix;
+
+  const detected = detectGcloud({ platform, env, homedir, fsImpl, execSyncImpl });
 
   const result = {
+    status: 'missing_gcloud',
     platform,
     isWindows: isWin,
     isMacOS: isMac,
-    gcloudInstalled: false,
-    gcloudPath: '',
-    gcloudVersion: '',
+    gcloudInstalled: detected.installed,
+    gcloudRunnable: detected.runnable,
+    gcloudPath: detected.path,
+    gcloudVersion: detected.version,
+    gcloudConfigDir: detected.configDir,
+    configAccessBlocked: detected.configAccessBlocked,
+    gcloudError: detected.error,
     authenticatedAccount: '',
     currentProject: targetProject || '',
     adcExists: false,
     adcPath: '',
     adcQuotaProject: '',
+    adcAccessBlocked: false,
+    networkBlocked: false,
     billingEnabled: false,
     billingAccountId: '',
     billingAccountDisplayName: '',
     billingCurrency: '',
+    openBillingAccounts: [],
+    billingAccountProjects: [],
+    accessibleProjects: [],
     killSwitchFunctionDeployed: false,
-    creditCheckNote: 'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。設定 90% 預算警報前，必須先使用 ask_question 詢問使用者目前剩餘可用抵免額總額與計算區間 (custom/month)。',
+    killSwitchProtectedProjects: [],
+    killSwitchSourceHash: '',
+    checkWarnings: [],
+    creditCheckNote:
+      'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。設定 90% 預算警報前，必須先使用 ask_question 多選確認目標 Google Cloud 專案，並詢問使用者目前剩餘可用抵免額總額與計算區間 (custom/month)。',
     recommendation: ''
   };
 
-  // 1. 搜尋 gcloud 執行檔
-  try {
-    const versionOut = execSync('gcloud --version', { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-    result.gcloudInstalled = true;
-    result.gcloudPath = 'gcloud';
-    result.gcloudVersion = versionOut.split('\n')[0].trim();
-  } catch (e) {
-    // 嘗試常見路徑搜尋
-    const candidates = isWin
-      ? [
-          path.join(process.env.LOCALAPPDATA || '', 'Google', 'Cloud SDK', 'google-cloud-sdk', 'bin', 'gcloud.cmd'),
-          'C:\\Program Files\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd',
-          'C:\\Program Files (x86)\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd'
-        ]
-      : [
-          '/opt/homebrew/bin/gcloud',
-          '/opt/homebrew/share/google-cloud-sdk/bin/gcloud',
-          '/usr/local/bin/gcloud',
-          '/usr/local/share/google-cloud-sdk/bin/gcloud',
-          path.join(os.homedir(), 'google-cloud-sdk', 'bin', 'gcloud')
-        ];
+  if (detected.error) {
+    result.checkWarnings.push(`gcloud 執行異常：${detected.error}`);
+  }
 
-    for (const p of candidates) {
-      if (fs.existsSync(p)) {
-        try {
-          const vOut = execSync(`"${p}" --version`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-          result.gcloudInstalled = true;
-          result.gcloudPath = p;
-          result.gcloudVersion = vOut.split('\n')[0].trim();
-          break;
-        } catch (err) {}
+  // 輔助：執行 gcloud 指令並分析失敗原因（區分權限/沙盒與網路問題）
+  function runGcloudQuery(cmd, label, { checkNetwork = false } = {}) {
+    try {
+      return execSyncImpl(cmd, {
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+    } catch (err) {
+      const rawErr = extractExecErrorOutput(err);
+      const classified = classifyGcloudError(rawErr);
+      const summary = summarizeGcloudError(rawErr);
+      if (classified.isPermissionError) {
+        result.configAccessBlocked = true;
       }
+      if (checkNetwork && classified.isNetworkError) {
+        result.networkBlocked = true;
+      }
+      if (summary) {
+        result.checkWarnings.push(`${label}失敗：${summary}`);
+      }
+      return null;
     }
   }
 
-  // 2. 檢查登入身分、預設專案與帳單帳戶幣別
-  if (result.gcloudInstalled) {
-    const gCmd = result.gcloudPath.includes(' ') ? `"${result.gcloudPath}"` : result.gcloudPath;
+  // 2. 僅在 gcloud 可執行時查詢登入身分、預設專案、帳單帳戶幣別與熔斷函式狀態
+  if (result.gcloudInstalled && result.gcloudRunnable) {
+    const gCmd = formatShellCmd(result.gcloudPath);
 
-    try {
-      const acc = execSync(`${gCmd} config get-value account`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }).trim();
+    const accOut = runGcloudQuery(`${gCmd} config get-value account`, '讀取 gcloud 登入帳號');
+    if (accOut !== null) {
+      const acc = accOut.trim();
       if (acc && acc !== '(unset)') {
         result.authenticatedAccount = acc;
       }
-    } catch (e) {}
+    }
 
     if (!result.currentProject) {
-      try {
-        const proj = execSync(`${gCmd} config get-value project`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }).trim();
+      const projOut = runGcloudQuery(`${gCmd} config get-value project`, '讀取 gcloud 預設專案');
+      if (projOut !== null) {
+        const proj = projOut.trim();
         if (proj && proj !== '(unset)') {
           result.currentProject = proj;
         }
-      } catch (e) {}
+      }
     }
 
     if (result.authenticatedAccount && result.currentProject) {
-      try {
-        const billingProjRaw = execSync(`${gCmd} billing projects describe ${result.currentProject} --format=json`, {
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'ignore'],
-          windowsHide: true
-        });
-        const billingProj = JSON.parse(billingProjRaw);
-        result.billingEnabled = Boolean(billingProj.billingEnabled);
-        if (billingProj.billingAccountName) {
-          result.billingAccountId = billingProj.billingAccountName.replace('billingAccounts/', '');
-        }
-      } catch (e) {}
-
-      if (result.billingAccountId) {
+      const billingProjRaw = runGcloudQuery(
+        `${gCmd} billing projects describe ${result.currentProject} --format=json`,
+        `查詢專案 (${result.currentProject}) 帳單狀態`,
+        { checkNetwork: true }
+      );
+      if (billingProjRaw !== null) {
         try {
-          const billingAccRaw = execSync(`${gCmd} billing accounts describe ${result.billingAccountId} --format=json`, {
-            encoding: 'utf8',
-            stdio: ['pipe', 'pipe', 'ignore'],
-            windowsHide: true
-          });
-          const billingAcc = JSON.parse(billingAccRaw);
-          result.billingCurrency = billingAcc.currencyCode || '';
-          result.billingAccountDisplayName = billingAcc.displayName || '';
-        } catch (e) {}
+          const billingProj = JSON.parse(billingProjRaw);
+          result.billingEnabled = Boolean(billingProj.billingEnabled);
+          if (billingProj.billingAccountName) {
+            result.billingAccountId = billingProj.billingAccountName.replace('billingAccounts/', '');
+          }
+        } catch (e) {
+          result.checkWarnings.push(`解析專案 (${result.currentProject}) 帳單回應失敗`);
+        }
       }
 
-      try {
-        const fnState = execSync(
-          `${gCmd} functions describe billing-kill-switch-fn --gen2 --region=us-central1 --project=${result.currentProject} --format="value(state)"`,
-          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }
-        ).trim();
-        if (fnState === 'ACTIVE') {
-          result.killSwitchFunctionDeployed = true;
+      if (result.billingAccountId) {
+        const billingAccRaw = runGcloudQuery(
+          `${gCmd} billing accounts describe ${result.billingAccountId} --format=json`,
+          `查詢帳單帳戶 (${result.billingAccountId}) 資訊`,
+          { checkNetwork: true }
+        );
+        if (billingAccRaw !== null) {
+          try {
+            const billingAcc = JSON.parse(billingAccRaw);
+            result.billingCurrency = billingAcc.currencyCode || '';
+            result.billingAccountDisplayName = billingAcc.displayName || '';
+          } catch (e) {
+            result.checkWarnings.push(`解析帳單帳戶 (${result.billingAccountId}) 回應失敗`);
+          }
         }
-      } catch (e) {}
+
+        if (!result.networkBlocked) {
+          const billingProjectsRaw = runGcloudQuery(
+            `${gCmd} billing projects list --billing-account=${result.billingAccountId} --format=json`,
+            `查詢帳單帳戶 (${result.billingAccountId}) 關聯專案`,
+            { checkNetwork: true }
+          );
+          if (billingProjectsRaw && billingProjectsRaw.trim()) {
+            try {
+              const items = JSON.parse(billingProjectsRaw);
+              if (Array.isArray(items)) {
+                result.billingAccountProjects = items
+                  .filter((item) => item && item.projectId && item.billingEnabled !== false)
+                  .map((item) => ({
+                    projectId: item.projectId,
+                    billingEnabled: Boolean(item.billingEnabled)
+                  }));
+              }
+            } catch (e) {}
+          }
+        }
+      }
+
+      const fnOut = runGcloudQuery(
+        `${gCmd} functions describe billing-kill-switch-fn --gen2 --region=us-central1 --project=${result.currentProject} --format=json`,
+        '查詢熔斷函式部署狀態',
+        { checkNetwork: true }
+      );
+      if (fnOut && fnOut.trim()) {
+        const trimmedFn = fnOut.trim();
+        if (trimmedFn === 'ACTIVE') {
+          result.killSwitchFunctionDeployed = true;
+        } else {
+          try {
+            const fnDesc = JSON.parse(trimmedFn);
+            if (fnDesc?.state === 'ACTIVE') {
+              result.killSwitchFunctionDeployed = true;
+              const fnEnv = fnDesc?.serviceConfig?.environmentVariables || {};
+              if (fnEnv.SOURCE_HASH) {
+                result.killSwitchSourceHash = fnEnv.SOURCE_HASH;
+              }
+              const rawProtected = fnEnv.TARGET_PROJECT_IDS || fnEnv.TARGET_PROJECT_ID || '';
+              if (rawProtected) {
+                const seenProtected = new Set();
+                for (const part of String(rawProtected).split(/[\s,;+]+/)) {
+                  const pid = part.trim();
+                  if (pid && !seenProtected.has(pid)) {
+                    seenProtected.add(pid);
+                    result.killSwitchProtectedProjects.push(pid);
+                  }
+                }
+              }
+            }
+          } catch (e) {}
+        }
+      }
+    }
+
+    if (
+      result.authenticatedAccount &&
+      result.billingAccountProjects.length === 0 &&
+      !result.networkBlocked &&
+      !result.configAccessBlocked
+    ) {
+      const accessibleRaw = runGcloudQuery(
+        `${gCmd} projects list --limit=50 --format="json(projectId,name,projectNumber)"`,
+        '查詢可存取 GCP 專案清單',
+        { checkNetwork: true }
+      );
+      if (accessibleRaw && accessibleRaw.trim()) {
+        try {
+          const items = JSON.parse(accessibleRaw);
+          if (Array.isArray(items)) {
+            result.accessibleProjects = items
+              .filter((item) => item && item.projectId)
+              .map((item) => ({
+                projectId: item.projectId,
+                name: item.name || item.projectId,
+                projectNumber: item.projectNumber ? String(item.projectNumber) : ''
+              }));
+          }
+        } catch (e) {}
+      }
+    }
+
+    if (
+      result.authenticatedAccount &&
+      !result.billingAccountId &&
+      !result.networkBlocked &&
+      !result.configAccessBlocked
+    ) {
+      const openAccountsRaw = runGcloudQuery(
+        `${gCmd} billing accounts list --filter="open=true" --format=json`,
+        '查詢可用帳單帳戶清單',
+        { checkNetwork: true }
+      );
+      if (openAccountsRaw && openAccountsRaw.trim()) {
+        try {
+          const items = JSON.parse(openAccountsRaw);
+          if (Array.isArray(items)) {
+            result.openBillingAccounts = items
+              .filter((item) => item && item.name)
+              .map((item) => ({
+                accountId: String(item.name).replace('billingAccounts/', ''),
+                displayName: item.displayName || '',
+                currencyCode: item.currencyCode || ''
+              }));
+          }
+        } catch (e) {}
+      }
     }
   }
 
-  // 3. 檢查 ADC 憑證路徑與配額專案 (quota_project_id)
-  const adcPaths = isWin
-    ? [
-        path.join(process.env.APPDATA || '', 'gcloud', 'application_default_credentials.json'),
-        path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json')
-      ]
-    : [
-        path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json')
-      ];
+  // 3. 檢查 ADC 憑證路徑與配額專案 (quota_project_id)，明確區分不存在與權限阻擋
+  const rawAdcPaths = [];
+  if ((env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()) {
+    rawAdcPaths.push(env.GOOGLE_APPLICATION_CREDENTIALS.trim());
+  }
+  rawAdcPaths.push(pathMod.join(result.gcloudConfigDir, 'application_default_credentials.json'));
+  if (isWin) {
+    if (env.APPDATA) {
+      rawAdcPaths.push(pathMod.join(env.APPDATA, 'gcloud', 'application_default_credentials.json'));
+    }
+    rawAdcPaths.push(pathMod.join(homedir, '.config', 'gcloud', 'application_default_credentials.json'));
+  } else {
+    rawAdcPaths.push(pathMod.join(homedir, '.config', 'gcloud', 'application_default_credentials.json'));
+  }
 
-  for (const ap of adcPaths) {
-    if (fs.existsSync(ap)) {
+  const seenAdcPaths = new Set();
+  for (const ap of rawAdcPaths) {
+    if (!ap || seenAdcPaths.has(ap)) continue;
+    seenAdcPaths.add(ap);
+    const access = checkPathAccess(ap, fsImpl);
+    if (access.accessible) {
       result.adcExists = true;
       result.adcPath = ap;
       try {
-        const adcJson = JSON.parse(fs.readFileSync(ap, 'utf8'));
+        const adcJson = JSON.parse(fsImpl.readFileSync(ap, 'utf8'));
         if (adcJson.quota_project_id) {
           result.adcQuotaProject = adcJson.quota_project_id;
         }
       } catch (e) {}
       break;
+    } else if (access.permissionDenied) {
+      result.adcAccessBlocked = true;
     }
   }
 
-  // 4. 產生診斷建議
+  if (!result.adcExists && result.configAccessBlocked) {
+    // 當父目錄受沙盒限制時，macOS 對底下檔案可能回報不可靠結果，一併標記受阻
+    result.adcAccessBlocked = true;
+  }
+
+  // 4. 決定狀態碼與診斷建議
+  const versionLabel = result.gcloudVersion ? `（${result.gcloudVersion}）` : '';
+
   if (!result.gcloudInstalled) {
+    result.status = 'missing_gcloud';
     result.recommendation = isWin
       ? '未偵測到 gcloud CLI。建議使用 winget 或官方安裝程式進行安裝。'
       : isMac
       ? '未偵測到 gcloud CLI。建議使用 Homebrew (brew install --cask gcloud-cli) 進行安裝。'
       : '未偵測到 gcloud CLI。請使用官方 curl 腳本安裝。';
+  } else if (!result.gcloudRunnable && result.configAccessBlocked) {
+    result.status = 'sandbox_or_permission_blocked';
+    result.recommendation = `已偵測到本機 gcloud CLI（${result.gcloudPath}）${versionLabel}，但目前執行環境無法讀取設定目錄（${result.gcloudConfigDir}），可能受沙盒限制或目錄權限不足。切勿重新安裝 gcloud，請改以非沙盒模式（BypassSandbox）或於本機終端機重新執行預檢。`;
+  } else if (!result.gcloudRunnable) {
+    result.status = 'gcloud_broken';
+    result.recommendation = `已偵測到 gcloud CLI（${result.gcloudPath}），但執行失敗：${result.gcloudError || '未知錯誤'}。請檢查 Python 環境（CLOUDSDK_PYTHON）或 SDK 安裝完整性。`;
   } else if (!result.authenticatedAccount) {
+    result.status = 'not_authenticated';
     result.recommendation = '已安裝 gcloud，但尚未登入 Google 帳號。請執行 gcloud auth login 完成登入。';
   } else if (!result.currentProject) {
+    result.status = 'no_project';
     result.recommendation = '已登入 gcloud，但尚未設定預設 GCP 專案。請執行 gcloud config set project <PROJECT_ID>。';
+  } else if (result.networkBlocked) {
+    result.status = 'network_blocked';
+    result.recommendation = `已登入 gcloud（${result.authenticatedAccount}）並設定專案（${result.currentProject}），但目前環境無法連線至 Google Cloud API（可能處於離線或沙盒無網路模式），無法查詢帳單與函式狀態。請以非沙盒模式（BypassSandbox）或於有網路的終端機重跑預檢。`;
   } else if (!result.billingEnabled) {
-    result.recommendation = `目前專案 (${result.currentProject}) 尚未綁定有效帳單帳戶 (或未啟用 cloudbilling.googleapis.com)。請先確認專案已連結帳單帳戶。`;
+    result.status = 'billing_disabled';
+    result.recommendation = result.killSwitchFunctionDeployed
+      ? `目前專案 (${result.currentProject}) 帳單已停用（可能已觸發 90% 自動熔斷）。請確認抵免額狀態，或透過多選流程重啟指定專案帳單並取消熔斷（自費繼續執行）。`
+      : `目前專案 (${result.currentProject}) 尚未綁定有效帳單帳戶 (或未啟用 cloudbilling.googleapis.com)。請先確認專案已連結帳單帳戶，或使用重啟帳單流程連結可用帳單帳戶。`;
+  } else if (!result.adcExists && result.adcAccessBlocked) {
+    result.status = 'sandbox_or_permission_blocked';
+    result.recommendation = `已偵測到本機 gcloud CLI 與專案設定，但無法讀取 ADC 憑證路徑（${result.gcloudConfigDir}）。請以非沙盒模式或檢查目錄權限後重試。`;
   } else if (!result.adcExists) {
+    result.status = 'adc_missing';
     result.recommendation = `已設定專案 (${result.currentProject})，但尚未設定應用程式預設憑證 (ADC)。建議執行 gcloud auth application-default login --project=${result.currentProject}。`;
   } else if (result.currentProject && result.adcQuotaProject && result.currentProject !== result.adcQuotaProject) {
+    result.status = 'adc_mismatch';
     result.recommendation = `目前 gcloud 預設專案 (${result.currentProject}) 與 ADC 配額專案 (${result.adcQuotaProject}) 不一致。若需使用 ADC，建議執行 gcloud auth application-default login --project=${result.currentProject} 重新對齊。`;
   } else {
+    result.status = 'ready';
     const currencyHint = result.billingCurrency ? ` (帳單預設幣別: ${result.billingCurrency})` : '';
-    result.recommendation = `環境完備${currencyHint}。設定 90% 自動熔斷預算前，請務必使用 ask_question 向使用者確認剩餘抵免額總額與計算區間 (預設 custom 從今日起算)。`;
+    result.recommendation = `環境完備${currencyHint}。設定 90% 自動熔斷預算前，請務必使用 ask_question 多選確認目標 Google Cloud 專案，並詢問剩餘抵免額總額與計算區間 (預設 custom 從今日起算)。`;
   }
 
   return result;
