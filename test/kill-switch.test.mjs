@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createStopBillingHandler,
+  evaluateKillSwitchTrigger,
+  extractIncidentProjectId,
   orderTargetProjectsForUnlink,
   parsePubSubPayload,
   parseTargetProjectIds
@@ -690,4 +692,146 @@ test('buildBudgetFilterPreservationFlags: 應正確保留 exclude-all-credits �
     }),
     ['--credit-types-treatment=exclude-all-credits', '--calendar-period=month']
   );
+});
+
+test('createStopBillingHandler (Cloud Monitoring v1.2): 僅於 incident.state=open 且在白名單時精準斷電，closed 與未授權專案一律略過', async () => {
+  const unlinked = [];
+  const mockClient = {
+    async getProjectBillingInfo() {
+      return [{ billingEnabled: true }];
+    },
+    async updateProjectBillingInfo({ name, projectBillingInfo }) {
+      assert.equal(projectBillingInfo.billingAccountName, '');
+      unlinked.push(name);
+    }
+  };
+
+  const handler = createStopBillingHandler({
+    billingClient: mockClient,
+    env: {
+      TARGET_PROJECT_IDS: 'proj-ctrl+proj-a+proj-b',
+      CONTROL_PROJECT_ID: 'proj-ctrl'
+    }
+  });
+
+  // 1. closed 復原事件絕不可觸發二度斷電
+  await handler(
+    encodePubSubEvent({
+      version: '1.2',
+      incident: {
+        incident_id: 'inc-1',
+        scoping_project_id: 'proj-b',
+        state: 'closed',
+        policy_name: 'Antigravity Pulse Kill-Switch (proj-b)',
+        condition_name: 'Vertex AI Token Burst'
+      }
+    })
+  );
+  assert.deepEqual(unlinked, []);
+
+  // 2. 偽造或未在白名單的專案絕不可觸發任何專案斷電
+  await handler(
+    encodePubSubEvent({
+      version: '1.2',
+      incident: {
+        incident_id: 'inc-2',
+        scoping_project_id: 'evil-unlisted-proj',
+        state: 'open',
+        policy_name: 'Spoofed Policy'
+      }
+    })
+  );
+  assert.deepEqual(unlinked, []);
+
+  // 3. 合法白名單專案 open 事件：預設只精準解綁該失控專案，不波及其他專案
+  await handler(
+    encodePubSubEvent({
+      version: '1.2',
+      incident: {
+        incident_id: 'inc-3',
+        scoping_project_id: 'proj-b',
+        state: 'open',
+        policy_name: 'Antigravity Pulse Kill-Switch (proj-b)',
+        condition_name: 'Vertex AI HTTP 429 Storm'
+      }
+    })
+  );
+  assert.deepEqual(unlinked, ['projects/proj-b']);
+});
+
+test('evaluateKillSwitchTrigger: 支援 MONITORING_UNLINK_SCOPE=all 全員斷電、單專案缺 scoping 降級與多專案缺 scoping 拒絕誤殺', () => {
+  assert.equal(
+    extractIncidentProjectId({ resource: { labels: { project_id: 'proj-from-resource' } } }),
+    'proj-from-resource'
+  );
+
+  const allScope = evaluateKillSwitchTrigger(
+    {
+      version: '1.2',
+      incident: { state: 'open', scoping_project_id: 'proj-a', policy_name: 'Pulse' }
+    },
+    {
+      targetProjectIds: ['proj-ctrl', 'proj-a', 'proj-b'],
+      controlProjectId: 'proj-ctrl',
+      monitoringUnlinkScope: 'all'
+    }
+  );
+  assert.equal(allScope.shouldUnlink, true);
+  assert.deepEqual(allScope.targets, ['proj-a', 'proj-b', 'proj-ctrl']);
+
+  const multiMissingProject = evaluateKillSwitchTrigger(
+    { version: '1.2', incident: { state: 'open', policy_name: 'Pulse' } },
+    { targetProjectIds: ['proj-a', 'proj-b'], controlProjectId: 'proj-a' }
+  );
+  assert.equal(multiMissingProject.shouldUnlink, false);
+  assert.equal(multiMissingProject.reason, 'missing_incident_project_multi_target');
+
+  const singleMissingProject = evaluateKillSwitchTrigger(
+    { version: '1.2', incident: { state: 'open', policy_name: 'Pulse' } },
+    { targetProjectIds: ['proj-solo'], controlProjectId: 'proj-solo' }
+  );
+  assert.equal(singleMissingProject.shouldUnlink, true);
+  assert.deepEqual(singleMissingProject.targets, ['proj-solo']);
+});
+
+test('setupKillSwitch --deploy-function-only: 無須 --amount 即可部署 Pub/Sub、函式與 IAM 且不建立 90% 預算', () => {
+  const parsed = parseCliArgs([
+    '--deploy-function-only',
+    '--target-projects=proj-a,proj-b',
+    '--control-project=proj-a',
+    '--monitoring-scope=all'
+  ]);
+  assert.equal(parsed.deployFunctionOnly, true);
+  assert.equal(parsed.monitoringUnlinkScope, 'all');
+
+  const commands = [];
+  const ok = setupKillSwitch({
+    deployFunctionOnly: true,
+    targetProjectIds: ['proj-a', 'proj-b'],
+    controlProjectId: 'proj-a',
+    monitoringUnlinkScope: 'all',
+    deps: createReadyGcloudDeps((cmd) => {
+      commands.push(cmd);
+      if (cmd.includes('billing projects describe proj-a')) {
+        return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
+      }
+      if (cmd.includes('billing projects describe proj-b')) {
+        return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
+      }
+      if (cmd.includes('functions describe')) {
+        if (commands.some((c) => c.includes('functions deploy'))) {
+          return 'sa-kill@ctrl.iam.gserviceaccount.com\n';
+        }
+        throw new Error('NOT_FOUND');
+      }
+      return '';
+    })
+  });
+
+  assert.equal(ok, true);
+  const deployCmd = commands.find((c) => c.includes('functions deploy billing-kill-switch-fn'));
+  assert.ok(deployCmd);
+  assert.match(deployCmd, /MONITORING_UNLINK_SCOPE=all/);
+  assert.equal(commands.some((c) => c.includes('billing budgets')), false);
+  assert.ok(commands.some((c) => c.includes('projects add-iam-policy-binding proj-b') && c.includes('roles/billing.projectManager')));
 });
