@@ -36,8 +36,8 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
     - **Gate A (Always-On & Unbounded Deploys)**: Prompts with `force_ask` on Cloud Run deploys missing `--max-instances` or setting `--min-instances >= 1`, hourly infrastructure (`gcloud sql/container/ai/compute create`, `terraform apply`), and `bq query` without `--maximum_bytes_billed`.
     - **Gate B (Global HTTP 429 Circuit Breaker)**: Hard-blocks (`deny`) retrying cloud/AI scripts or CLI commands once `>= 3` recent `HTTP 429` / `RESOURCE_EXHAUSTED` signals appear in command outputs.
     - **Gate C (Eval & High-Cost AI APIs)**: Hard-blocks (`deny`) `agents-cli eval` traces exceeding `100 KB` or `24,000` chars per tool response; enforces `force_ask` on Vertex AI managed judges, Context Caching, and Veo/Batch APIs.
-    - **Gate D (High-Risk Config Writes)**: Enforces `force_ask` when writing managed judges into `eval_config.yaml`, `minInstances >= 1` into Cloud Run/App Hosting configs, or hourly Terraform resources. `AGY_COST_GUARD_BYPASS=1` only downgrades `deny` to `force_ask`.
-  - **Pre-Deploy 0-LLM Static Audit Skill (`/antigravity-agent-platform:cost-audit`)**: Scans any project directory for oversized traces, managed eval configs, unbounded tool JSON dumps, always-on deploy flags, high-cost AI APIs, and unmocked live LLM tests.
+    - **Gate D (High-Risk Config & Code Writes)**: Enforces `force_ask` when writing managed judges into `eval_config.yaml`, `minInstances >= 1` into Cloud Run/App Hosting configs, hourly Terraform resources, unbounded pretty-printed tool JSON dumps, high-cost AI APIs (`Veo` / `Context Caching` / `Batch` / `EvaluateInstances`), or unmocked live LLM SDK calls in unit tests. `AGY_COST_GUARD_BYPASS=1` only downgrades `deny` to `force_ask`.
+  - **Automatic Silent `SessionStart` Cost Audit (`hooks.json` + `scripts/cost-audit.mjs`)**: Runs a zero-token local static scan automatically at session startup with a strict time budget (silent `{}` when clean; injects a concise risk notice only when existing files contain oversized traces, managed eval configs, unbounded tool JSON dumps, always-on deploy flags, high-cost AI APIs, or unmocked live LLM tests). Can also be run manually via `node scripts/cost-audit.mjs [TARGET_DIR]`.
 - **Official Standard Plugin Architecture**: Complies with the Antigravity `plugin.json` and root `hooks.json` specifications, verified via `agy plugin validate` so your rules and hooks travel seamlessly to any new machine.
 
 ## How to Manage and Switch Plugins
@@ -74,28 +74,25 @@ antigravity-agent-platform/
 ├── package.json
 ├── hooks.json
 ├── scripts/
+│   ├── cost-audit.mjs
 │   ├── cost-guard-policy.mjs
 │   └── cost-guard-hook.mjs
 ├── rules/
 │   └── AGENTS.md
 ├── skills/
-│   ├── agy-agent-platform/
-│   │   ├── SKILL.md
-│   │   ├── references/
-│   │   │   ├── install-gcloud.md
-│   │   │   ├── agent-platform-setup.md
-│   │   │   └── billing-guard.md
-│   │   └── scripts/
-│   │       ├── check-env.mjs
-│   │       ├── gcloud-utils.mjs
-│   │       ├── install-gcloud.mjs
-│   │       ├── monitoring-guard.mjs
-│   │       ├── setup-killswitch.mjs
-│   │       └── spend-cap.mjs
-│   └── cost-audit/
+│   └── setup-guard/
 │       ├── SKILL.md
+│       ├── references/
+│       │   ├── install-gcloud.md
+│       │   ├── agent-platform-setup.md
+│       │   └── billing-guard.md
 │       └── scripts/
-│           └── audit-project.mjs
+│           ├── check-env.mjs
+│           ├── gcloud-utils.mjs
+│           ├── install-gcloud.mjs
+│           ├── monitoring-guard.mjs
+│           ├── setup-killswitch.mjs
+│           └── spend-cap.mjs
 ├── cloud-function/
 │   ├── package.json
 │   ├── index.js
@@ -114,10 +111,10 @@ antigravity-agent-platform/
 
 ## Command & Skill Reference
 
-### `/antigravity-agent-platform:agy-agent-platform`
+### `/antigravity-agent-platform:setup-guard`
 
 ```text
-/antigravity-agent-platform:agy-agent-platform
+/antigravity-agent-platform:setup-guard
 ```
 
 - **When to Use**:
@@ -133,18 +130,6 @@ antigravity-agent-platform/
 
 - **Arguments**:
   - No required arguments. Launch the command directly to start the interactive wizard.
-
-### `/antigravity-agent-platform:cost-audit`
-
-```text
-/antigravity-agent-platform:cost-audit
-```
-
-- **When to Use**:
-  - Before deploying any AI or Google Cloud project, adding evaluation pipelines, or wiring up webhooks, to run a zero-token local static audit across all 8 major cloud cost-spike vectors.
-- **How It Works**:
-  1. Runs `node skills/cost-audit/scripts/audit-project.mjs <TARGET_DIR>` to flag oversized traces, managed eval configs, unbounded tool JSON dumps, always-on Cloud Run/Terraform definitions, high-cost AI APIs, and unmocked live LLM tests.
-  2. Pairs with `check-env.mjs` to expose `unprotectedBillingProjects` under the same Billing Account and provide direct Vertex AI Quota Console URLs.
 
 ## License
 

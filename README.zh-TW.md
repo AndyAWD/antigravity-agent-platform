@@ -36,8 +36,8 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
     - **閘門 A（常駐與無上限部署）**：攔截缺 `--max-instances` 或開 `--min-instances >= 1` 的 Cloud Run 部署、按小時計費基礎設施（Cloud SQL / GKE / GPU VM / Vertex Endpoint / NAT / `terraform apply`）及未設 `--maximum_bytes_billed` 的 `bq query`（`force_ask`）。
     - **閘門 B（全域 429 斷路器）**：近期命令輸出連續出現 `>= 3` 次 `HTTP 429` / `RESOURCE_EXHAUSTED` 時，阻斷（`deny`）重跑任何雲端或 AI 執行指令。
     - **閘門 C（評估與高單價 AI API）**：`agents-cli eval` 追蹤檔超過 `100 KB` 或單工具超過 `24,000` 字元直接硬阻斷（`deny`）；託管裁判、Context Caching、Veo／Batch API 強制人工確認（`force_ask`）。
-    - **閘門 D（危險設定檔寫入）**：於 `eval_config.yaml`、`apphosting.yaml`、`deploy*.sh`、`*.tf` 寫入託管裁判或常駐資源時強制確認（`force_ask`）；加上 `AGY_COST_GUARD_BYPASS=1` 僅將 `deny` 降級為 `force_ask`。
-  - **上雲前 0-LLM 靜態成本掃描技能（`/antigravity-agent-platform:cost-audit`）**：自動掃描任何專案之工具回傳膨脹、評估設定、超肥追蹤檔、部署上限、高單價 API 與未 mock 的真實雲端測試。
+    - **閘門 D（危險設定與高成本程式碼寫入）**：於 `eval_config.yaml`、`apphosting.yaml`、`deploy*.sh`、`*.tf` 寫入託管裁判或常駐資源，或於程式碼寫入無上限工具縮排 JSON、高單價 AI API（Veo / Context Caching / Batch / `EvaluateInstances`）與未 mock 的真實模型單元測試時強制確認（`force_ask`）；加上 `AGY_COST_GUARD_BYPASS=1` 僅將 `deny` 降級為 `force_ask`。
+  - **開工自動靜默成本掃描（`hooks.json` `SessionStart` ＋ `scripts/cost-audit.mjs`）**：開啟新對話時自動於本機執行 0-LLM 靜態掃描（具時間預算上限）；0 風險時完全靜默（回傳 `{}`），僅於既有專案存在超肥追蹤檔、託管評估、工具回傳膨脹、常駐部署、高單價 API 或未 mock 真實測試時自動注入風險摘要（亦可手動執行 `node scripts/cost-audit.mjs [TARGET_DIR]` 輸出完整 JSON 報告）。
 - **官方標準外掛架構**：遵循 Antigravity 官方 `plugin.json` 與根目錄 `hooks.json` 規範，通過 `agy plugin validate` 驗證，換電腦一鍵安裝即可帶走完整規則與掛鉤。
 
 ## 如何管理與切換外掛程式
@@ -74,28 +74,25 @@ antigravity-agent-platform/
 ├── package.json
 ├── hooks.json
 ├── scripts/
+│   ├── cost-audit.mjs
 │   ├── cost-guard-policy.mjs
 │   └── cost-guard-hook.mjs
 ├── rules/
 │   └── AGENTS.md
 ├── skills/
-│   ├── agy-agent-platform/
-│   │   ├── SKILL.md
-│   │   ├── references/
-│   │   │   ├── install-gcloud.md
-│   │   │   ├── agent-platform-setup.md
-│   │   │   └── billing-guard.md
-│   │   └── scripts/
-│   │       ├── check-env.mjs
-│   │       ├── gcloud-utils.mjs
-│   │       ├── install-gcloud.mjs
-│   │       ├── monitoring-guard.mjs
-│   │       ├── setup-killswitch.mjs
-│   │       └── spend-cap.mjs
-│   └── cost-audit/
+│   └── setup-guard/
 │       ├── SKILL.md
+│       ├── references/
+│       │   ├── install-gcloud.md
+│       │   ├── agent-platform-setup.md
+│       │   └── billing-guard.md
 │       └── scripts/
-│           └── audit-project.mjs
+│           ├── check-env.mjs
+│           ├── gcloud-utils.mjs
+│           ├── install-gcloud.mjs
+│           ├── monitoring-guard.mjs
+│           ├── setup-killswitch.mjs
+│           └── spend-cap.mjs
 ├── cloud-function/
 │   ├── package.json
 │   ├── index.js
@@ -114,10 +111,10 @@ antigravity-agent-platform/
 
 ## 指令功能說明
 
-### `/antigravity-agent-platform:agy-agent-platform`
+### `/antigravity-agent-platform:setup-guard`
 
 ```text
-/antigravity-agent-platform:agy-agent-platform
+/antigravity-agent-platform:setup-guard
 ```
 
 - **使用情境**：
@@ -133,18 +130,6 @@ antigravity-agent-platform/
 
 - **參數說明**：
   - 無需強制參數，直接輸入指令即可啟動互動式引導流程。
-
-### `/antigravity-agent-platform:cost-audit`
-
-```text
-/antigravity-agent-platform:cost-audit
-```
-
-- **使用情境**：
-  - 在任何新 AI 或 Google Cloud 專案開工、新增評估集或上雲部署前，希望以 0 詞元本機靜態掃描全面排查 8 大爆帳地雷時。
-- **運作流程**：
-  1. 執行 `node skills/cost-audit/scripts/audit-project.mjs <TARGET_DIR>` 靜態掃描追蹤檔體積、評估設定、工具回傳上限、Cloud Run / Terraform 常駐資源、高單價 AI API 與未 mock 的雲端測試。
-  2. 搭配 `check-env.mjs` 檢查同帳單未受保護之裸奔專案（`unprotectedBillingProjects`）與 Vertex AI 配額上限連結，產出分級修補清單。
 
 ## 授權條款
 
