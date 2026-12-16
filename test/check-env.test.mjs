@@ -517,3 +517,71 @@ test('checkEnv 情境 F: 專案已觸發熔斷 (billing_disabled) 時應查詢 o
   ]);
   assert.match(res.recommendation, /重啟指定專案帳單並取消熔斷/);
 });
+
+test('checkEnv 情境 G: 應自動找出同帳單帳戶下未納入 90% 熔斷名單之裸奔專案並產出配額連結', () => {
+  const fsImpl = createMockFs({
+    files: {
+      '/opt/homebrew/bin/gcloud': '#!/bin/sh',
+      '/Users/test/.config/gcloud': '',
+      '/Users/test/.config/gcloud/active_config': 'default',
+      '/Users/test/.config/gcloud/application_default_credentials.json': JSON.stringify({
+        quota_project_id: 'ctrl-proj'
+      })
+    }
+  });
+
+  const execSyncImpl = (cmd) => {
+    if (cmd.includes('--version')) return 'Google Cloud SDK 571.0.0\n';
+    if (cmd.includes('config get-value account')) return 'user@example.com\n';
+    if (cmd.includes('config get-value project')) return 'ctrl-proj\n';
+    if (cmd.includes('billing projects describe')) {
+      return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01TEST-9999' });
+    }
+    if (cmd.includes('billing accounts describe')) {
+      return JSON.stringify({ displayName: 'Dev Card', currencyCode: 'TWD' });
+    }
+    if (cmd.includes('billing projects list')) {
+      return JSON.stringify([
+        { projectId: 'ctrl-proj', billingEnabled: true },
+        { projectId: 'app-proj', billingEnabled: true },
+        { projectId: 'orphan-exp-1', billingEnabled: true },
+        { projectId: 'orphan-exp-2', billingEnabled: true },
+        { projectId: 'disabled-proj', billingEnabled: false }
+      ]);
+    }
+    if (cmd.includes('functions describe')) {
+      return JSON.stringify({
+        state: 'ACTIVE',
+        serviceConfig: {
+          environmentVariables: {
+            TARGET_PROJECT_IDS: 'ctrl-proj+app-proj',
+            SOURCE_HASH: 'abc123def456'
+          }
+        }
+      });
+    }
+    return '';
+  };
+
+  const res = checkEnv({
+    deps: {
+      platform: 'darwin',
+      env: { PATH: '/opt/homebrew/bin:/usr/bin' },
+      homedir: '/Users/test',
+      fsImpl,
+      execSyncImpl
+    }
+  });
+
+  assert.equal(res.status, 'ready');
+  assert.deepEqual(res.unprotectedBillingProjects, ['orphan-exp-1', 'orphan-exp-2']);
+  assert.equal(
+    res.quotaConsoleUrls['ctrl-proj'],
+    'https://console.cloud.google.com/iam-admin/quotas?project=ctrl-proj'
+  );
+  assert.equal(
+    res.quotaConsoleUrls['orphan-exp-1'],
+    'https://console.cloud.google.com/iam-admin/quotas?project=orphan-exp-1'
+  );
+  assert.ok(res.checkWarnings.some((w) => w.includes('orphan-exp-1') && w.includes('未納入 90% 熔斷保護')));
+});
