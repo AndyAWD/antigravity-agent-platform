@@ -13,3 +13,11 @@
 * 進行環境偵測與 gcloud 安裝指引時，必須主動識別作業系統（Windows / macOS / Linux），並提供該平台專屬的黃金路徑（如 Windows 的 winget 或官方安裝包、macOS 的 Homebrew 或 curl 腳本）。
 * 在 Windows 平台上執行指令時，嚴禁硬編碼含空格之路徑，需以 `powershell -Command "& '<path>' ..."` 安全呼叫；在 macOS/Linux 上需自動繼承 PATH。
 * **區分環境受限與工具缺失**：若預檢腳本回報 `gcloudInstalled: true` 且 `configAccessBlocked: true` 或 `networkBlocked: true`（例如終端機沙盒阻擋 `~/.config/gcloud` 存取或切斷網路），**嚴禁**誤判為未安裝 `gcloud` 或未綁定帳單，必須向使用者說明已偵測到的 `gcloud` 路徑與實際限制原因，並先改以非沙盒模式（請求授權）或於本機終端機重檢。
+
+## 3. 全方位費用防呆守則（補齊預算遙測延遲與 8 大爆帳風險）
+由於 Google Cloud 預算推播存在數小時延遲，90% 雲端預算熔斷僅能防跨日緩慢消耗，無法阻止數分鐘內的瞬時暴衝或未納入清單之專案扣款。代理於任何專案開發、測試、評估或部署雲端服務時，必須嚴格遵守以下五項通用準則：
+* **工具輸出與代理迴圈雙重上限**：撰寫供模型讀取外部資料的工具函式（API、JSON、網頁）時，必須篩選目標欄位、去重與移除無關語系、停用縮排美化（如 `indent=2`）並強制加入字數硬上限（建議 `<= 24,000` 字元）；設計上線 Agent 時須設最大輪數上限，且在 GCP 隨用即付模式下未獲使用者同意不得啟動高併發多代理扇出（如大規模 `/swarm` 或 `run_workflow`）。
+* **評估、高單價 API 與測試隔離**：建立評估設定（`eval_config.yaml`）預設僅啟用本機 0 詞元規則與輕量指定裁判，嚴禁未經同意啟用 Vertex AI 託管黑盒裁判（`hallucination`、`final_response_quality`、`tool_use_quality`）；日常單元測試呼叫模型 SDK 必須 mock 或加環境變數開關；呼叫 Veo 影片、Batch API、Context Caching（須設短 TTL）或任何批次腳本前，首次必須先測 `1` 筆並確認規模。
+* **常駐資源與無上限部署把關**：部署 Cloud Run 預設必須設定 `--min-instances=0` 與明確 `--max-instances` 上限，公開端點（`--allow-unauthenticated`）須有簽章驗證或限流；未經使用者明確確認嚴禁建立按小時計費之常駐資源（Cloud SQL、GKE、GPU VM、Vertex AI 專屬端點、Cloud NAT / VPC Connector）；執行 `bq query` 須附 `--maximum_bytes_billed`。
+* **全域 `HTTP 429` 斷路停損**：任何終端機命令輸出連續出現 `HTTP 429` / `RESOURCE_EXHAUSTED` 時，**嚴禁**自動反覆重跑或改參數連試（夾雜於 429 之間的成功呼叫仍照常計費），必須立即中止並檢查單次輸入大小、重試迴圈與配額狀態。
+* **裸奔專案盤點、配額上限與不可私自繞過掛鉤**：執行環境預檢若發現 `unprotectedBillingProjects`（同帳單下已綁卡卻未進熔斷名單的專案），須主動提醒使用者納入熔斷或解除閒置專案帳單；完成熔斷後須引導設定 Vertex AI API 配額（Quota）硬上限並於上雲前執行 `/antigravity-agent-platform:cost-audit`。若本外掛 `cost-guard` 掛鉤回傳 `deny`，代理**嚴禁**未獲使用者明確同意即私自加上 `AGY_COST_GUARD_BYPASS=1`。

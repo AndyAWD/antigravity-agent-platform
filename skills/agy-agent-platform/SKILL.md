@@ -25,7 +25,7 @@ description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 m
 ---
 
 ### 步驟 1：跨平台環境預檢
-執行預檢腳本，偵測作業系統、gcloud 安裝路徑、沙盒／權限與網路狀態、帳號登入、ADC 狀態、目標專案綁定之帳單帳戶與預設幣別（`billingCurrency`，如 `TWD` 或 `USD`）、同帳單帳戶關聯專案清單（`billingAccountProjects` / `accessibleProjects`），以及現有熔斷函式所保護的專案清單（`killSwitchProtectedProjects`）：
+執行預檢腳本，偵測作業系統、gcloud 安裝路徑、沙盒／權限與網路狀態、帳號登入、ADC 狀態、目標專案綁定之帳單帳戶與預設幣別（`billingCurrency`，如 `TWD` 或 `USD`）、同帳單帳戶關聯專案清單（`billingAccountProjects` / `accessibleProjects`）、現有熔斷函式所保護的專案清單（`killSwitchProtectedProjects`），以及**同帳單下尚未納入熔斷保護之裸奔專案（`unprotectedBillingProjects`）與各專案 Vertex AI 配額設定連結（`quotaConsoleUrls`）**：
 > 💡 若當前工作目錄非本外掛根目錄，請將下方指令中的 `skills/agy-agent-platform/scripts/...`（以及步驟 5 的 `cloud-function/...`、`setup-killswitch.mjs`）替換為實際外掛安裝路徑 `<PLUGIN_DIR>/...`。
 ```bash
 node skills/agy-agent-platform/scripts/check-env.mjs
@@ -199,13 +199,18 @@ node skills/agy-agent-platform/scripts/check-env.mjs
 
 ---
 
-### 步驟 6：切換 Antigravity 專案與完成提醒
+### 步驟 6：補齊即時防爆配額（Quota）上限、切換 Antigravity 專案與完成提醒
 
-1. **在 Antigravity 切換至 GCP 專案（隨用即付模式）**：
+1. **【強烈建議】補齊即時防爆配額（Quota）上限、清理裸奔專案與執行上雲前健檢**：
+   - 明確向使用者說明三道防線分工：**本機 `PreToolUse` 掛鉤**（指令送出前即時攔截）＋ **雲端 API 配額（Quota）上限**（防數分鐘瞬時暴衝，超限當場拒收不計費）＋ **90% 預算自動熔斷**（防跨日累計超支）。
+   - 直接從 `check-env.mjs` 的 `quotaConsoleUrls` 列出各專案之配額直達網址（`https://console.cloud.google.com/iam-admin/quotas?project=<TARGET_PROJECT_ID>`），引導於 `Vertex AI API`（`aiplatform.googleapis.com`）調降每分鐘請求數或詞元數上限。
+   - 若 `check-env.mjs` 回報 `unprotectedBillingProjects` 非空，主動提醒使用者將使用中專案一併納入保護，或將閒置專案執行 `gcloud billing projects unlink <IDLE_PROJECT_ID>` 解除綁定。
+   - 告知使用者：本外掛同時已啟用本機 **`cost-guard` `PreToolUse` 四大類通用費用掛鉤**（涵蓋常駐與無上限部署、全域 `>= 3` 次 `HTTP 429` 斷路器、超肥追蹤檔與高單價 AI API、危險設定檔寫入），且未來於任何專案開發或上雲前皆可執行 `/antigravity-agent-platform:cost-audit` 進行 0-LLM 靜態成本掃描。
+2. **在 Antigravity 切換至 GCP 專案（隨用即付模式）**：
    - 告知使用者：
      - 若在 **Antigravity CLI（`agy`）** 中原先使用個人訂閱登入，可先輸入 `/logout` 登出，再重新登入並切換至上述已設定防刷卡保護的 GCP 雲端專案（或執行 `agy --project <PROJECT_ID>`），即可透過 Agent Platform 隨用即付模式安全使用雲端推理模型。
      - 在 **Antigravity 2.0 桌面版與 IDE** 中，直接於專案選擇器選取受保護的 `<PROJECT_ID>` 即可，無須手動產生任何 API 金鑰。
-2. **安全復原提醒**：
+3. **安全復原提醒**：
    - 說明日後若觸發 90% 自動熔斷（收到 `403 Billing disabled`），**所有受保護專案皆會解除帳單關聯**；在確認抵免額補充或下個月額度生效後，可針對需要恢復的各專案執行 `gcloud billing projects link <PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>` 重新連結帳單恢復使用，或直接要求代理執行「重啟指定專案帳單並取消熔斷」。
 
 ---

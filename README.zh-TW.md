@@ -27,7 +27,16 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
   - 自動偵測同帳單帳戶下之專案清單與帳單帳戶綁定幣別（`currencyCode`），設定前強制透過多選 `ask_question` 選擇目標保護專案，並互動詢問目前剩餘可用抵免額總額與計算區間（預設推薦 `custom` 自動套用 `--start-date` 從當日起算以排除過往已用完之歷史抵免額，亦支援 `month` 月度重置）。
   - 一鍵完成 Cloud Billing 共用預算快訊（強制啟用 `exclude-all-credits` 追蹤抵免前原始總消耗量，並透過 `--filter-projects` 涵蓋全部勾選專案）、Cloud Pub/Sub 主題、Cloud Run 函式（Node.js 22 ES Modules）部署，並**自動綁定服務帳戶解除帳單所需之身分與存取權管理（Identity and Access Management）（IAM）權限**（`roles/billing.projectManager`、`roles/browser` 與 `roles/billing.viewer`）。
   - 達 90% 門檻時自動批次解除所有受保護專案之帳單關聯（若控制專案也在保護清單內則壓軸解綁）；內建 `--dry-run-test` 安全演練模式，可在不實際切斷帳單的情況下驗證 Pub/Sub 觸發與全專案帳單 API 權限。
-- **官方標準外掛架構**：遵循 Antigravity 官方 `plugin.json` 清單規範，通過 `agy plugin validate` 驗證，支援多裝置快速分發與無縫熱更新。
+- **四層全方位費用防呆聯防（跨電腦自動生效，補齊雲端預算延遲盲區）**：
+  - **共用政策核心（`scripts/cost-guard-policy.mjs`）**：統一維護體積門檻、高單價 API 與常駐基礎設施規則，串連預檢、即時掛鉤與專案掃描。
+  - **同帳單裸奔專案偵測與配額指引（`check-env.mjs`）**：自動比對同帳單帳戶下已啟用帳單但未納入 90% 熔斷名單之專案（`unprotectedBillingProjects`），並輸出各專案 Vertex AI 配額頁面直達連結（`quotaConsoleUrls`）。
+  - **本機四大類即時費用安檢門（`hooks.json` ＋ `scripts/cost-guard-hook.mjs`）**：於 `PreToolUse` 階段自動把關（一般 `git`、`grep`、`pytest`、`node --test`、`gcloud` 唯讀指令直接放行）：
+    - **閘門 A（常駐與無上限部署）**：攔截缺 `--max-instances` 或開 `--min-instances >= 1` 的 Cloud Run 部署、按小時計費基礎設施（Cloud SQL / GKE / GPU VM / Vertex Endpoint / NAT / `terraform apply`）及未設 `--maximum_bytes_billed` 的 `bq query`（`force_ask`）。
+    - **閘門 B（全域 429 斷路器）**：近期命令輸出連續出現 `>= 3` 次 `HTTP 429` / `RESOURCE_EXHAUSTED` 時，阻斷（`deny`）重跑任何雲端或 AI 執行指令。
+    - **閘門 C（評估與高單價 AI API）**：`agents-cli eval` 追蹤檔超過 `100 KB` 或單工具超過 `24,000` 字元直接硬阻斷（`deny`）；託管裁判、Context Caching、Veo／Batch API 強制人工確認（`force_ask`）。
+    - **閘門 D（危險設定檔寫入）**：於 `eval_config.yaml`、`apphosting.yaml`、`deploy*.sh`、`*.tf` 寫入託管裁判或常駐資源時強制確認（`force_ask`）；加上 `AGY_COST_GUARD_BYPASS=1` 僅將 `deny` 降級為 `force_ask`。
+  - **上雲前 0-LLM 靜態成本掃描技能（`/antigravity-agent-platform:cost-audit`）**：自動掃描任何專案之工具回傳膨脹、評估設定、超肥追蹤檔、部署上限、高單價 API 與未 mock 的真實雲端測試。
+- **官方標準外掛架構**：遵循 Antigravity 官方 `plugin.json` 與根目錄 `hooks.json` 規範，通過 `agy plugin validate` 驗證，換電腦一鍵安裝即可帶走完整規則與掛鉤。
 
 ## 如何管理與切換外掛程式
 
@@ -61,25 +70,38 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
 antigravity-agent-platform/
 ├── plugin.json
 ├── package.json
+├── hooks.json
+├── scripts/
+│   ├── cost-guard-policy.mjs
+│   └── cost-guard-hook.mjs
 ├── rules/
 │   └── AGENTS.md
 ├── skills/
-│   └── agy-agent-platform/
+│   ├── agy-agent-platform/
+│   │   ├── SKILL.md
+│   │   ├── references/
+│   │   │   ├── install-gcloud.md
+│   │   │   ├── agent-platform-setup.md
+│   │   │   └── billing-guard.md
+│   │   └── scripts/
+│   │       ├── check-env.mjs
+│   │       ├── gcloud-utils.mjs
+│   │       ├── install-gcloud.mjs
+│   │       └── setup-killswitch.mjs
+│   └── cost-audit/
 │       ├── SKILL.md
-│       ├── references/
-│       │   ├── install-gcloud.md
-│       │   ├── agent-platform-setup.md
-│       │   └── billing-guard.md
 │       └── scripts/
-│           ├── check-env.mjs
-│           ├── gcloud-utils.mjs
-│           ├── install-gcloud.mjs
-│           └── setup-killswitch.mjs
+│           └── audit-project.mjs
 ├── cloud-function/
 │   ├── package.json
 │   ├── index.js
 │   ├── deploy.ps1
 │   └── deploy.sh
+├── test/
+│   ├── check-env.test.mjs
+│   ├── cost-audit.test.mjs
+│   ├── cost-guard-hook.test.mjs
+│   └── kill-switch.test.mjs
 ├── README.md
 └── README.zh-TW.md
 ```
@@ -105,6 +127,18 @@ antigravity-agent-platform/
 
 - **參數說明**：
   - 無需強制參數，直接輸入指令即可啟動互動式引導流程。
+
+### `/antigravity-agent-platform:cost-audit`
+
+```text
+/antigravity-agent-platform:cost-audit
+```
+
+- **使用情境**：
+  - 在任何新 AI 或 Google Cloud 專案開工、新增評估集或上雲部署前，希望以 0 詞元本機靜態掃描全面排查 8 大爆帳地雷時。
+- **運作流程**：
+  1. 執行 `node skills/cost-audit/scripts/audit-project.mjs <TARGET_DIR>` 靜態掃描追蹤檔體積、評估設定、工具回傳上限、Cloud Run / Terraform 常駐資源、高單價 AI API 與未 mock 的雲端測試。
+  2. 搭配 `check-env.mjs` 檢查同帳單未受保護之裸奔專案（`unprotectedBillingProjects`）與 Vertex AI 配額上限連結，產出分級修補清單。
 
 ## 授權條款
 
