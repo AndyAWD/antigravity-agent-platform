@@ -5,11 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { auditProject } from '../skills/cost-audit/scripts/audit-project.mjs';
+import {
+  auditProject,
+  evaluateSessionStart,
+  formatSessionStartNotice
+} from '../scripts/cost-audit.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const AUDIT_SCRIPT = path.resolve(__dirname, '../skills/cost-audit/scripts/audit-project.mjs');
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const AUDIT_SCRIPT = path.resolve(__dirname, '../scripts/cost-audit.mjs');
 
 function makeTempProject(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cost-audit-test-'));
@@ -130,7 +135,7 @@ test('auditProject 對已完成防呆瘦身與 mock 的安全專案應全數通�
   assert.deepEqual(report.findings, []);
 });
 
-test('端到端 CLI 執行 skills/cost-audit/scripts/audit-project.mjs 應輸出合法 JSON 體檢報告', (t) => {
+test('端到端 CLI 執行 scripts/cost-audit.mjs 應輸出合法 JSON 體檢報告', (t) => {
   const dir = makeTempProject(t);
   writeRel(dir, 'tests/eval/eval_config.yaml', 'metrics_to_run:\n  - deterministic_linter_check\n');
 
@@ -138,4 +143,75 @@ test('端到端 CLI 執行 skills/cost-audit/scripts/audit-project.mjs 應輸出
   const parsed = JSON.parse(stdout);
   assert.equal(parsed.summary.passed, true);
   assert.equal(parsed.targetDir, path.resolve(dir));
+});
+
+test('evaluateSessionStart: 0 風險專案、不存在目錄與本外掛專案本身應回傳 {}（完全靜默）', (t) => {
+  const safeDir = makeTempProject(t);
+  writeRel(safeDir, 'apphosting.yaml', 'runConfig:\n  minInstances: 0\n  maxInstances: 2\n');
+
+  assert.deepEqual(evaluateSessionStart({ cwd: safeDir }), {});
+  assert.deepEqual(evaluateSessionStart({ cwd: path.join(safeDir, 'does-not-exist') }), {});
+  assert.deepEqual(evaluateSessionStart({}), {});
+  assert.deepEqual(evaluateSessionStart({ cwd: PLUGIN_ROOT }), {});
+});
+
+test('evaluateSessionStart: 有風險時應回傳嚴格 protojson injectSteps，且 HIGH 優先並支援超過筆數截斷', (t) => {
+  const dir = makeTempProject(t);
+  writeRel(dir, 'apphosting.yaml', 'runConfig:\n  minInstances: 2\n');
+  writeRel(dir, 'src/video_worker.py', 'def f(c):\n    return c.models.generate_videos(model="veo-3")\n');
+  writeRel(dir, 'agents/data_tool.py', 'def t(x):\n    return x.model_dump_json(indent=2)\n');
+
+  const res = evaluateSessionStart({ cwd: dir }, { maxItems: 2 });
+  assert.deepEqual(Object.keys(res), ['injectSteps']);
+  assert.equal(res.injectSteps.length, 1);
+  assert.deepEqual(Object.keys(res.injectSteps[0]), ['systemMessage']);
+  assert.deepEqual(Object.keys(res.injectSteps[0].systemMessage), ['systemMessage']);
+
+  const msg = res.injectSteps[0].systemMessage.systemMessage;
+  assert.match(msg, /偵測到 3 項潛在雲端爆帳風險（high: 1, medium: 2）/);
+  assert.match(msg, /\[HIGH\] apphosting\.yaml:1/);
+  assert.match(msg, /另有 1 項未展開/);
+  assert.ok(msg.indexOf('[HIGH]') < msg.indexOf('[MEDIUM]'));
+  assert.equal(formatSessionStartNotice({ findings: [] }), '');
+});
+
+test('auditProject 超過時間預算時應提前中止並標記 truncatedByTimeBudget=true', (t) => {
+  const dir = makeTempProject(t);
+  writeRel(dir, 'src/a.py', 'print(1)\n');
+  writeRel(dir, 'src/b.py', 'print(2)\n');
+
+  let tick = 1000;
+  const fakeNow = () => {
+    tick += 500;
+    return tick;
+  };
+  const report = auditProject(dir, { maxDurationMs: 100, nowFn: fakeNow });
+  assert.equal(report.truncatedByTimeBudget, true);
+});
+
+test('端到端 CLI 執行 scripts/cost-audit.mjs --hook 應輸出嚴格 SessionStart protojson（含非法 JSON fail-open）', (t) => {
+  const safeDir = makeTempProject(t);
+  writeRel(safeDir, 'apphosting.yaml', 'runConfig:\n  minInstances: 0\n');
+
+  const silentOut = execFileSync(process.execPath, [AUDIT_SCRIPT, '--hook'], {
+    input: JSON.stringify({ hookEventName: 'SessionStart', cwd: safeDir }),
+    encoding: 'utf8'
+  });
+  assert.deepEqual(JSON.parse(silentOut), {});
+
+  const riskyDir = makeTempProject(t);
+  writeRel(riskyDir, 'apphosting.yaml', 'runConfig:\n  minInstances: 3\n');
+  const riskyOut = execFileSync(process.execPath, [AUDIT_SCRIPT, '--hook'], {
+    input: JSON.stringify({ hookEventName: 'SessionStart', cwd: riskyDir }),
+    encoding: 'utf8'
+  });
+  const parsedRisky = JSON.parse(riskyOut);
+  assert.equal(parsedRisky.injectSteps.length, 1);
+  assert.match(parsedRisky.injectSteps[0].systemMessage.systemMessage, /apphosting\.yaml/);
+
+  const malformedOut = execFileSync(process.execPath, [AUDIT_SCRIPT, '--hook'], {
+    input: '{invalid json',
+    encoding: 'utf8'
+  });
+  assert.deepEqual(JSON.parse(malformedOut), {});
 });

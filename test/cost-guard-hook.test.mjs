@@ -581,3 +581,131 @@ test('閘門 C & D: Context Caching / Veo / Batch API 與寫入常駐部署設�
   assert.equal(tfRisk.decision, 'force_ask');
   assert.match(tfRisk.reason, /google_sql_database_instance/);
 });
+
+test('閘門 D 程式碼寫入: 無上限工具縮排 JSON、高單價 AI API 與未 mock 真實模型測試應 force_ask，具備護欄或局部編輯已受保護原檔則 allow', (t) => {
+  const cwd = makeTempWorkspace(t);
+
+  // 1) 工具檔寫入 indent=2 且無字數上限 -> force_ask；有 MAX_CHARS -> allow
+  const unsafeToolWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'agents', 'data_tool.py'),
+        Content: 'def get_data(ctx):\n    return ctx.model_dump_json(indent=2)\n'
+      }
+    }
+  });
+  assert.equal(unsafeToolWrite.decision, 'force_ask');
+  assert.match(unsafeToolWrite.reason, /美化縮排序列化 JSON/);
+
+  const safeToolWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'agents', 'data_tool.py'),
+        Content: 'MAX_CHARS = 24000\ndef get_data(ctx):\n    return ctx.model_dump_json(indent=2)[:MAX_CHARS]\n'
+      }
+    }
+  });
+  assert.deepEqual(safeToolWrite, { decision: 'allow' });
+
+  // 局部 edit_file 修改已定義 MAX_CHARS 的既有工具檔（即使 Replacement 本身不含上限關鍵字）-> allow（零誤報）
+  const existingSafeTool = path.join(cwd, 'agents', 'existing_safe_tool.py');
+  fs.mkdirSync(path.dirname(existingSafeTool), { recursive: true });
+  fs.writeFileSync(existingSafeTool, 'MAX_CHARS = 24000\ndef get_data(x):\n    return str(x)[:MAX_CHARS]\n', 'utf8');
+  const safeToolPartialEdit = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'edit_file',
+      args: {
+        Path: existingSafeTool,
+        Replacement: '    raw = json.dumps(x, indent=2)'
+      }
+    }
+  });
+  assert.deepEqual(safeToolPartialEdit, { decision: 'allow' });
+
+  // 局部 edit_file 修改未設上限的既有工具檔 -> force_ask
+  const existingUnsafeTool = path.join(cwd, 'agents', 'existing_unsafe_tool.py');
+  fs.writeFileSync(existingUnsafeTool, 'def get_data(x):\n    return str(x)\n', 'utf8');
+  const unsafeToolPartialEdit = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'edit_file',
+      args: {
+        Path: existingUnsafeTool,
+        Replacement: '    return json.dumps(x, indent=2)'
+      }
+    }
+  });
+  assert.equal(unsafeToolPartialEdit.decision, 'force_ask');
+
+  // 2) 非測試程式碼寫入高單價 AI API（Veo / Context Caching / EvaluateInstances）-> force_ask；純註解 -> allow
+  const veoCodeWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'src', 'video_worker.py'),
+        Content: 'def make_clip(client):\n    return client.models.generate_videos(model="veo-3")\n'
+      }
+    }
+  });
+  assert.equal(veoCodeWrite.decision, 'force_ask');
+  assert.match(veoCodeWrite.reason, /Veo/);
+
+  const commentOnlyCodeWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'src', 'video_worker.py'),
+        Content: '# 注意不要直接呼叫 generate_videos 或 cached_contents.create\nprint("ok")\n'
+      }
+    }
+  });
+  assert.deepEqual(commentOnlyCodeWrite, { decision: 'allow' });
+
+  // 3) 單元測試寫入真實模型 SDK 且缺少 mock／閘門 -> force_ask；有 MagicMock 或局部編輯已含 MagicMock 原檔 -> allow
+  const unmockedTestWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'tests', 'test_live_agent.py'),
+        Content: 'from google import genai\ndef test_q():\n    c = genai.Client()\n    assert c.models.generate_content()\n'
+      }
+    }
+  });
+  assert.equal(unmockedTestWrite.decision, 'force_ask');
+  assert.match(unmockedTestWrite.reason, /真實模型呼叫特徵/);
+
+  const mockedTestWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'tests', 'test_live_agent.py'),
+        Content: 'from unittest.mock import MagicMock\ndef test_q():\n    c = MagicMock()\n    assert c.models.generate_content()\n'
+      }
+    }
+  });
+  assert.deepEqual(mockedTestWrite, { decision: 'allow' });
+
+  const existingMockedTest = path.join(cwd, 'tests', 'test_mocked_existing.py');
+  fs.mkdirSync(path.dirname(existingMockedTest), { recursive: true });
+  fs.writeFileSync(existingMockedTest, 'from unittest.mock import MagicMock\ndef test_base():\n    assert MagicMock()\n', 'utf8');
+  const mockedPartialEdit = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'edit_file',
+      args: {
+        Path: existingMockedTest,
+        Replacement: 'def test_new():\n    assert c.models.generate_content()\n'
+      }
+    }
+  });
+  assert.deepEqual(mockedPartialEdit, { decision: 'allow' });
+});
