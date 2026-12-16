@@ -2,7 +2,7 @@
   "name": "antigravity-agent-platform",
   "displayName": "Antigravity Agent Platform",
   "version": "1.0.0",
-  "description": "自動設定 Google Antigravity 的 Agent Platform 認證模式，跨平台 (Windows/macOS) 智慧安裝與綁定 gcloud，並提供支援多專案共用保護的 90% 抵免額自動熔斷防刷卡安全保護。",
+  "description": "自動設定 Google Antigravity 的 Agent Platform 認證模式與跨平台 gcloud，並提供完整的四層 GCP 防刷卡聯防架構：上雲前 0-LLM 成本掃描（cost-audit）、本機 PreToolUse 四大類費用安檢門、同帳單裸奔專案偵測與配額指引，以及多專案共用 90% 抵免額雲端自動熔斷。",
   "author": {
     "name": "Andy",
     "email": "anandydy529@gmail.com"
@@ -16,10 +16,14 @@
     "google-cloud",
     "vertex-ai",
     "billing-guard",
-    "kill-switch"
+    "kill-switch",
+    "cost-guard",
+    "cost-audit",
+    "hooks"
   ],
   "suggestedPrompts": [
     "設定 Agent Platform 認證，並啟用 90% 防刷卡保護",
-    "檢查 gcloud 環境與專案抵免額狀態"
+    "檢查 gcloud 環境、未保護裸奔專案與抵免額狀態",
+    "執行專案上雲前防爆帳成本健檢"
   ]
 }

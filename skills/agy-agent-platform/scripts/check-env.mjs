@@ -10,6 +10,10 @@ import {
   formatShellCmd,
   summarizeGcloudError
 } from './gcloud-utils.mjs';
+import {
+  buildVertexQuotaConsoleUrl,
+  computeUnprotectedBillingProjects
+} from '../../../scripts/cost-guard-policy.mjs';
 
 /**
  * 跨平台環境預檢腳本 (Check Environment)
@@ -56,10 +60,14 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     accessibleProjects: [],
     killSwitchFunctionDeployed: false,
     killSwitchProtectedProjects: [],
+    unprotectedBillingProjects: [],
+    quotaConsoleUrls: {},
     killSwitchSourceHash: '',
     checkWarnings: [],
     creditCheckNote:
       'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。設定 90% 預算警報前，必須先使用 ask_question 多選確認目標 Google Cloud 專案，並詢問使用者目前剩餘可用抵免額總額與計算區間 (custom/month)。',
+    costGuardReminder:
+      '90% 預算熔斷因 GCP 計費遙測延遲僅能防跨日累計超支；請同步至 quotaConsoleUrls 調降 Vertex AI API 每分鐘配額上限（防數分鐘瞬爆）、解除閒置未保護專案之帳單關聯，並於上雲前執行 /antigravity-agent-platform:cost-audit。',
     recommendation: ''
   };
 
@@ -298,6 +306,35 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
   if (!result.adcExists && result.configAccessBlocked) {
     // 當父目錄受沙盒限制時，macOS 對底下檔案可能回報不可靠結果，一併標記受阻
     result.adcAccessBlocked = true;
+  }
+
+  // 3.5 彙整同帳單帳戶下的未受保護裸奔專案與 Vertex AI 配額頁面直達連結
+  if (result.billingAccountProjects.length > 0) {
+    result.unprotectedBillingProjects = computeUnprotectedBillingProjects(
+      result.billingAccountProjects,
+      result.killSwitchProtectedProjects
+    );
+    if (result.unprotectedBillingProjects.length > 0) {
+      result.checkWarnings.push(
+        `同一帳單帳戶 (${result.billingAccountId || 'unknown'}) 下尚有 ${result.unprotectedBillingProjects.length} 個已啟用帳單但未納入 90% 熔斷保護之專案：${result.unprotectedBillingProjects.join(', ')}。建議將使用中專案納入熔斷保護，或先解除閒置專案帳單綁定。`
+      );
+    }
+  }
+
+  const quotaTargetProjects = new Set();
+  if (result.currentProject) {
+    quotaTargetProjects.add(result.currentProject);
+  }
+  for (const pid of result.killSwitchProtectedProjects) {
+    quotaTargetProjects.add(pid);
+  }
+  for (const item of result.billingAccountProjects) {
+    if (item?.projectId) {
+      quotaTargetProjects.add(item.projectId);
+    }
+  }
+  for (const pid of quotaTargetProjects) {
+    result.quotaConsoleUrls[pid] = buildVertexQuotaConsoleUrl(pid);
   }
 
   // 4. 決定狀態碼與診斷建議
