@@ -298,7 +298,7 @@ export function auditProject(targetDir, options = {}) {
       '執行 node skills/agy-agent-platform/scripts/check-env.mjs 檢查同帳單帳戶是否有未受 90% 熔斷保護之裸奔專案（unprotectedBillingProjects）',
       '至 GCP Console「IAM 與管理 > 配額與系統限制」調降 Vertex AI API 每分鐘配額上限（防短時間瞬時暴衝）',
       '解除暫時不使用或已結束實驗之 GCP 專案帳單關聯（gcloud billing projects unlink <PROJECT_ID>）',
-      '個人開發測試帳號建議評估綁定低可用餘額虛擬卡／簽帳卡或設定銀行單筆刷卡上限作為最後兜底'
+      '切勿依賴預付卡／虛擬卡或故意扣款失敗止損（GCP 不支援預付／虛擬卡，扣款失敗後已產生之費用仍屬未清償欠款）'
     ]
   };
 }
