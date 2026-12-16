@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md)
 
 `antigravity-agent-platform` is an official standard plugin for the Google Antigravity ecosystem, providing comprehensive support for the Antigravity Command-Line Interface (`agy`), the Antigravity Integrated Development Environment, and the Antigravity 2.0 Desktop Application.
 
-This plugin offers cross-platform (Windows & macOS) automated pre-check and installation guidance for the Google Cloud SDK (`gcloud`), streamlined configuration for Agent Platform cloud authentication, and a multi-project shared 90% Credit Cloud Kill Switch (Plan A) to help prevent unexpected credit card charges.
+This plugin offers cross-platform (Windows & macOS) automated pre-check and installation guidance for the Google Cloud SDK (`gcloud`), streamlined configuration for Agent Platform cloud authentication, and a **user-selectable three-layer cloud cost guard** (Google Cloud native `Spend Cap Budgets`, 1–3 minute `Cloud Monitoring` pulse kill switch, and multi-project shared 90% credit budget kill switch) paired with local pre-execution gates to help prevent unexpected credit card charges.
 
 > [!WARNING]
 > **Disclaimer & Billing Risk Warning**
@@ -23,10 +23,12 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
 - **Cross-Platform Intelligent Pre-Check & Installation**: Automatically identifies Windows and macOS environments, guiding automated installation through native package managers (`winget`, Homebrew) or official installers.
 - **`agy` CLI `/logout` GCP Project Switching & Keyless Auth**: Built for users switching `agy` CLI from consumer subscription login to a Google Cloud project via `/logout` (for example, using GCP promotional credits for Agent Platform models). Aligns `gcloud` and Application Default Credentials (ADC) without manual API key generation.
 - **One-Click Agent Platform API Enablement**: Enables `aiplatform.googleapis.com`, `cloudaicompanion.googleapis.com`, `generativelanguage.googleapis.com`, `agentregistry.googleapis.com`, and `geminicloudassist.googleapis.com` across your selected GCP project(s).
-- **90% Credit Automated Cloud Kill Switch (Multi-Project Shared Protection)**:
-  - Automatically discovers projects linked to the same Cloud Billing Account and detects the billing currency (`currencyCode`). Prompts you via multi-select `ask_question` to choose target project(s) and confirm your remaining credit amount and calculation window (`custom` / `--start-date` starting from today by default to exclude previously consumed historical credits, or `month` for monthly resets).
-  - Deploys a shared Cloud Billing Budget (`exclude-all-credits` to track gross spend before promotional credits are deducted, scoped with `--filter-projects`), Cloud Pub/Sub, and the Cloud Run Function (`billing-kill-switch-fn` on Node.js 22 ES Modules), while **automatically binding the required IAM roles** (`roles/billing.projectManager`, `roles/browser`, and `roles/billing.viewer`) across every protected project.
-  - Batch-unlinks billing for all protected projects when spend reaches 90% (unlinking the control project last if included). Includes a `--dry-run-test` mode to safely verify Pub/Sub delivery and Cloud Billing API permissions across all protected projects without unlinking billing.
+- **Three-Layer Selectable Cloud Billing Guard (Mix-and-Match via Multi-Select)**:
+  - **Fast Guard 2 — Google Cloud Native `Spend Cap Budgets` (`spend-cap.mjs`)**: Calls the Cloud Billing Budgets REST API v1 directly to configure monthly gross-spend caps per `(project × eligible service)` across Vertex AI / Agent Platform, Gemini API, Cloud Run, and Cloud Run functions. Pauses new requests within minutes without deleting resources, auto-resets monthly, and supports `--list`, `--lift` (`ENFORCED` → `AWAITING_NEXT_PERIOD`), and `--delete`.
+  - **Fast Guard 1 — 1–3 Minute `Cloud Monitoring` Pulse Kill Switch (`monitoring-guard.mjs`)**: Calls the Cloud Monitoring API v3 directly (no `gcloud beta` required) to monitor 5-minute `REDUCE_SUM` Vertex AI token bursts and HTTP `429` storms. On `incident.state === "open"`, triggers `billing-kill-switch-fn` to surgically unlink only the runaway allowlisted project (never fires on `closed` recovery notifications; includes `--list`, `--disable`, `--enable`, and `--delete`).
+  - **Cross-Day All-Service Backstop — 90% Credit Cloud Kill Switch (`setup-killswitch.mjs`, supports `--deploy-function-only`)**:
+    - Automatically discovers projects linked to the same Cloud Billing Account and detects `currencyCode`. Prompts via multi-select `ask_question` to choose target project(s), pick desired cloud guard layers, and confirm custom amounts (never hardcoding preset amounts) and windows (`custom` / `--start-date` or `month`).
+    - Deploys the shared Cloud Billing Budget (`exclude-all-credits` + `--filter-projects`), Cloud Pub/Sub, and the dual-mode `billing-kill-switch-fn` (Node.js 22 ES Modules handling both Billing Budget alerts and Cloud Monitoring Schema 1.2 incidents), automatically binds required IAM roles (`roles/billing.projectManager`, `roles/browser`, `roles/billing.viewer`), and verifies via `--dry-run-test`.
 - **Four-Layer Unified Cost Defense (Portable Across Machines, Closing Billing Latency Gaps)**:
   - **Single Policy Source (`scripts/cost-guard-policy.mjs`)**: Centralizes payload thresholds, always-on cloud resource patterns, high-cost AI APIs, and quota console URL builders across pre-check, hooks, and project auditing.
   - **Unprotected Project Detection & Quota Links (`check-env.mjs`)**: Computes billing-enabled projects under the same Billing Account that are missing from your 90% kill switch (`unprotectedBillingProjects`) and emits direct Vertex AI Quota Console URLs (`quotaConsoleUrls`).
@@ -87,7 +89,9 @@ antigravity-agent-platform/
 │   │       ├── check-env.mjs
 │   │       ├── gcloud-utils.mjs
 │   │       ├── install-gcloud.mjs
-│   │       └── setup-killswitch.mjs
+│   │       ├── monitoring-guard.mjs
+│   │       ├── setup-killswitch.mjs
+│   │       └── spend-cap.mjs
 │   └── cost-audit/
 │       ├── SKILL.md
 │       └── scripts/
@@ -101,7 +105,9 @@ antigravity-agent-platform/
 │   ├── check-env.test.mjs
 │   ├── cost-audit.test.mjs
 │   ├── cost-guard-hook.test.mjs
-│   └── kill-switch.test.mjs
+│   ├── kill-switch.test.mjs
+│   ├── monitoring-guard.test.mjs
+│   └── spend-cap.test.mjs
 ├── README.md
 └── README.zh-TW.md
 ```
@@ -122,8 +128,8 @@ antigravity-agent-platform/
   1. **Cross-Platform Pre-Check**: Inspects operating system, `gcloud` installation path, active login session, ADC status, linked Billing Account, billing currency (`currencyCode`), billing-linked projects, and kill switch protection status.
   2. **Intelligent Setup Guidance**: Automates `gcloud` installation if missing; launches browser authentication for account and credential binding if not logged in.
   3. **Cloud API Enablement**: Enables Agent Platform, Vertex AI, and Cloud Billing Budgets APIs for all selected target projects.
-  4. **Multi-Select Target Projects & Cloud Kill Switch Deployment**: Uses multi-select `ask_question` (`is_multi_select: true`) to pick target GCP project(s) and prompts (without misleading preset amount options) for your remaining credit amount and window (`custom` with `--start-date` from today or `month`), deploys `billing-kill-switch-fn`, binds IAM roles (`roles/billing.projectManager`, `roles/browser`, and `roles/billing.viewer`) across all selected projects, and links a shared 90% gross-spend budget alert (`exclude-all-credits` + `--filter-projects`) to the Pub/Sub topic.
-  5. **Dry-Run Verification & Model Connection Check**: Supports `--dry-run-test` to validate the pipeline safely and verifies project readiness across `agy` CLI, Antigravity 2.0 Desktop, and IDE.
+  4. **Multi-Select Target Projects & Three-Layer Cloud Guard Composition**: Uses multi-select `ask_question` (`is_multi_select: true`) for both target GCP project(s) and cloud guard layers (without misleading preset amount options) to configure any combination of native `Spend Cap Budgets` (`spend-cap.mjs`), 1–3 minute `Cloud Monitoring` pulse kill switch (`monitoring-guard.mjs`), and the shared 90% credit budget kill switch (`setup-killswitch.mjs`).
+  5. **Dry-Run Verification, Recovery Controls & Connection Check**: Supports `--dry-run-test`, lifting enforced Spend Caps (`--lift`), pausing Monitoring pulse alerts (`--disable`), and multi-select billing resume (`--resume-billing`), while verifying project readiness across `agy` CLI, Antigravity 2.0 Desktop, and IDE.
 
 - **Arguments**:
   - No required arguments. Launch the command directly to start the interactive wizard.

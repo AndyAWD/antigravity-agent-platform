@@ -4,7 +4,7 @@
 
 `antigravity-agent-platform` 是專為 Google Antigravity 生態系設計的官方標準外掛程式（Plugin），完整支援 Antigravity 命令列介面（Command-Line Interface）（`agy`）、Antigravity 整合開發環境（Integrated Development Environment）以及 Antigravity 2.0 桌面應用程式（Desktop Application）。
 
-本外掛提供跨平台（Windows 與 macOS）Google Cloud SDK（`gcloud`）自動預檢與安裝指引、快速設定 Agent Platform 雲端認證，並整合支援多專案共用保護的 90% 抵免額雲端即時熔斷機制（方案 A），協助降低抵免額耗盡後被信用卡扣款的風險。
+本外掛提供跨平台（Windows 與 macOS）Google Cloud SDK（`gcloud`）自動預檢與安裝指引、快速設定 Agent Platform 雲端認證，並整合**可自由多選組合的三層雲端防刷卡防護**（Google 官方原生消費上限 `Spend Cap`、`Cloud Monitoring` 1–3 分鐘脈搏斷電、多專案共用 90% 抵免額雲端自動熔斷）與本機四道安檢門，協助降低超額消費與意外信用卡扣款風險。
 
 > [!WARNING]
 > **免責聲明與費用風險警告（Disclaimer & Billing Risk Warning）**
@@ -23,10 +23,12 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
 - **跨平台智慧預檢與安裝引導**：自動辨識 Windows 與 macOS 作業系統，引導透過系統套件管理工具（`winget`、Homebrew）或官方安裝包設定 `gcloud` 命令列工具。
 - **支援 `agy` CLI `/logout` 切換雲端專案與免金鑰認證**：針對透過 `/logout` 將 `agy` CLI 切換為 Google Cloud 專案隨用即付模式（如運用 GCP 抵免額呼叫 Agent Platform 雲端推理模型）的使用者，自動對齊本機 `gcloud` 與應用程式預設憑證（Application Default Credentials）（ADC），無須手動產生 API 金鑰。
 - **Agent Platform 雲端服務一鍵開通**：為選取的雲端專案一鍵啟用 `aiplatform.googleapis.com`、`cloudaicompanion.googleapis.com`、`generativelanguage.googleapis.com`、`agentregistry.googleapis.com` 與 `geminicloudassist.googleapis.com`。
-- **90% 抵免額雲端自動熔斷機制（支援多專案共用保護）**：
-  - 自動偵測同帳單帳戶下之專案清單與帳單帳戶綁定幣別（`currencyCode`），設定前強制透過多選 `ask_question` 選擇目標保護專案，並互動詢問目前剩餘可用抵免額總額與計算區間（預設推薦 `custom` 自動套用 `--start-date` 從當日起算以排除過往已用完之歷史抵免額，亦支援 `month` 月度重置）。
-  - 一鍵完成 Cloud Billing 共用預算快訊（強制啟用 `exclude-all-credits` 追蹤抵免前原始總消耗量，並透過 `--filter-projects` 涵蓋全部勾選專案）、Cloud Pub/Sub 主題、Cloud Run 函式（Node.js 22 ES Modules）部署，並**自動綁定服務帳戶解除帳單所需之身分與存取權管理（Identity and Access Management）（IAM）權限**（`roles/billing.projectManager`、`roles/browser` 與 `roles/billing.viewer`）。
-  - 達 90% 門檻時自動批次解除所有受保護專案之帳單關聯（若控制專案也在保護清單內則壓軸解綁）；內建 `--dry-run-test` 安全演練模式，可在不實際切斷帳單的情況下驗證 Pub/Sub 觸發與全專案帳單 API 權限。
+- **三層可自由多選組合之雲端防刷卡機制（依反應速度與覆蓋面互補）**：
+  - **快警報 2 — Google 官方原生消費上限（`Spend Cap`，`spend-cap.mjs`）**：直接透過 Cloud Billing Budgets REST API v1 為指定「專案 × 服務」（支援 Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions）設定自訂每月消費上限；超額數分鐘內自動暫停該服務新請求、不刪除資料且每月自動重置，並提供 `--list`、`--lift`（處理 `ENFORCED` 鎖定改為 `AWAITING_NEXT_PERIOD`）與 `--delete` 一鍵管理。
+  - **快警報 1 — `Cloud Monitoring` 1–3 分鐘脈搏斷電（`monitoring-guard.mjs`）**：直接呼叫 Cloud Monitoring API v3（免裝 `gcloud beta` 元件），以 `REDUCE_SUM` 單序列監控每 5 分鐘 Vertex AI 詞元暴衝與 HTTP `429` 風暴；觸發 `open` 事件時 1–3 分鐘內透過 Pub/Sub 通知 `billing-kill-switch-fn` 精準解除該失控專案帳單（忽略 `closed` 事件且嚴守白名單，支援 `--list`、`--disable`、`--enable`、`--delete`）。
+  - **慢警報總兜底 — 90% 抵免額雲端自動熔斷（`setup-killswitch.mjs`，支援多專案共用與 `--deploy-function-only`）**：
+    - 自動偵測同帳單帳戶下之專案清單與帳單帳戶綁定幣別（`currencyCode`），設定前強制透過多選 `ask_question` 選擇目標保護專案與欲啟用的雲端防護層，並互動詢問自訂金額（嚴禁硬編碼預設金額）與計算區間（預設 `custom` 自動套用 `--start-date` 排除歷史已用抵免額，亦支援 `month` 月度重置）。
+    - 一鍵完成 Cloud Billing 共用預算快訊（強制啟用 `exclude-all-credits` 與 `--filter-projects`）、Cloud Pub/Sub 主題、Cloud Run 函式（`billing-kill-switch-fn`，Node.js 22 ES Modules，同時相容 Budget 警報與 Monitoring Schema 1.2）部署，並**自動綁定身分與存取權管理（Identity and Access Management）（IAM）權限**（`roles/billing.projectManager`、`roles/browser`、`roles/billing.viewer`）與 `--dry-run-test` 安全演練。
 - **四層全方位費用防呆聯防（跨電腦自動生效，補齊雲端預算延遲盲區）**：
   - **共用政策核心（`scripts/cost-guard-policy.mjs`）**：統一維護體積門檻、高單價 API 與常駐基礎設施規則，串連預檢、即時掛鉤與專案掃描。
   - **同帳單裸奔專案偵測與配額指引（`check-env.mjs`）**：自動比對同帳單帳戶下已啟用帳單但未納入 90% 熔斷名單之專案（`unprotectedBillingProjects`），並輸出各專案 Vertex AI 配額頁面直達連結（`quotaConsoleUrls`）。
@@ -87,7 +89,9 @@ antigravity-agent-platform/
 │   │       ├── check-env.mjs
 │   │       ├── gcloud-utils.mjs
 │   │       ├── install-gcloud.mjs
-│   │       └── setup-killswitch.mjs
+│   │       ├── monitoring-guard.mjs
+│   │       ├── setup-killswitch.mjs
+│   │       └── spend-cap.mjs
 │   └── cost-audit/
 │       ├── SKILL.md
 │       └── scripts/
@@ -101,7 +105,9 @@ antigravity-agent-platform/
 │   ├── check-env.test.mjs
 │   ├── cost-audit.test.mjs
 │   ├── cost-guard-hook.test.mjs
-│   └── kill-switch.test.mjs
+│   ├── kill-switch.test.mjs
+│   ├── monitoring-guard.test.mjs
+│   └── spend-cap.test.mjs
 ├── README.md
 └── README.zh-TW.md
 ```
@@ -122,8 +128,8 @@ antigravity-agent-platform/
   1. **跨平台環境預檢**：自動偵測作業系統、`gcloud` 安裝路徑、身分登入狀態、應用程式預設憑證（ADC）、帳單帳戶預設幣別（`currencyCode`）、同帳單帳戶專案清單以及自動熔斷函式保護狀態。
   2. **智慧安裝與綁定引導**：若缺少 `gcloud`，依作業系統引導自動安裝；若未登入，開啟瀏覽器完成帳號與憑證綁定。
   3. **雲端 API 啟用**：為所有勾選的目標專案啟用 Agent Platform、Vertex AI 與 Cloud Billing Budgets 相關 API。
-  4. **互動多選目標專案與雲端 90% 共用熔斷部署**：先透過 `ask_question`（目標專案採多選 `is_multi_select: true`，金額選項不列出誤導性預設金額）引導使用者勾選受保護專案、輸入目前剩餘可用抵免額總額與計算區間（預設 `custom` 以 `--start-date` 從當日起算，或 `month` 每月重置），再自動部署 `billing-kill-switch-fn` Cloud Run 函式、為所有目標專案配置 IAM 解綁權限，並建立共用 90% 預算警示（`exclude-all-credits` + `--filter-projects`）與 Pub/Sub 主題串接。
-  5. **安全演練與連線驗證**：支援透過 `--dry-run-test` 驗證熔斷管線權限，並確認專案可於 `agy` CLI、Antigravity 2.0 桌面版與 IDE 正常連線。
+  4. **互動多選目標專案與三層雲端防護自由組合**：透過 `ask_question`（目標專案與防護層皆採多選 `is_multi_select: true`，金額選項絕不列出預設金額）自由組合 Google 官方原生 `Spend Cap`（`spend-cap.mjs`）、`Cloud Monitoring` 1–3 分鐘脈搏斷電（`monitoring-guard.mjs`）與 90% 共用抵免額熔斷（`setup-killswitch.mjs`），並自動完成函式部署、IAM 授權與通知通道串接。
+  5. **安全演練、解除鎖定與連線驗證**：支援 `--dry-run-test` 演練、一鍵解除 `Spend Cap` 鎖定（`--lift`）、暫停脈搏斷電（`--disable`）與多選重啟帳單（`--resume-billing`），並確認專案可於 `agy` CLI、Antigravity 2.0 桌面版與 IDE 正常連線。
 
 - **參數說明**：
   - 無需強制參數，直接輸入指令即可啟動互動式引導流程。

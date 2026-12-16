@@ -1,113 +1,132 @@
-# 90% 抵免額自動熔斷與防刷卡架構指南
+# 多層雲端防刷卡與自動熔斷架構指南
 
-本文件提供 Google Cloud 雲端即時熔斷機制（方案 A）的架構細節、IAM 權限綁定、運作邏輯與緊急處置程序。
+本文件提供 `antigravity-agent-platform` 完整防爆帳架構的技術細節、反應時間比較、IAM 權限綁定、官方原生消費上限（Spend Cap）、1–3 分鐘監控脈搏斷電（Cloud Monitoring）與 90% 抵免額總兜底熔斷之運作邏輯與緊急復原程序。
 
 ---
 
-## 1. 為什麼需要 90% 熔斷與物理限制說明？
+## 1. 為什麼單靠 90% 預算熔斷不夠？多層聯防全景圖
 
-* **計費延遲（Billing Telemetry Latency）**：Google Cloud 帳單與計費遙測通常有數十分鐘至數小時（官方文件標示最長可達 24 小時）的匯總延遲。若設定 100% 熔斷，收到通知時往往已經超額而被信用卡扣款。
-* **10% 安全緩衝**：將熔斷觸發點設定在抵免額的 90%，預留的 10% 緩衝區能在一般日常開發速度下吸收計費延遲期間的權杖（Token）用量，大幅降低超額扣款風險。
-* ⚠️ **高併發穿倉風險提醒**：若在極短時間（例如 1 小時內）啟動大量平行子代理（Subagents）或未瘦身的雲端評估裁判（Vertex AI Evaluation），費用會先落於未結算的即時費用（Live Costs），在 GCP 標準帳單系統完成結算並發送 Pub/Sub 訊息前即可能突破 100% 抵免額。
+* **計費遙測延遲（Billing Telemetry Latency）**：Google Cloud 標準帳單與預算彙總通常有數十分鐘至數小時（官方文件標示最長可達 24 小時）的延遲。當程式迴圈或超大輸入評估在 15–20 分鐘內連續消耗數千萬詞元（Token）時，費用會先累積於即時費用（Live Costs），等到 90% 預算推播送達時往往已經超額。
+* **本外掛的完整解決方案**：以本機事前攔截（0 秒）＋ 雲端配額硬煞車（當場拒收）＋ **三層可自由多選組合的雲端防護**，依速度與覆蓋面互補：
 
-### 1.1 四層聯防架構（從本機寫碼到雲端總斷電，覆蓋 8 大爆帳風險）
+| 防線層級 | 元件 | 反應時間 | 覆蓋範圍 | 觸發後動作 | 主要限制與注意事項 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **本機 1：上雲前健檢** | `skills/cost-audit/` ＋ `audit-project.mjs` | 寫碼／發版前 | 專案內 6 大類成本地雷 | 輸出分級清單與修復指引 | 需於上雲或改評估前執行 |
+| **本機 2：事前安檢門** | `hooks.json` ＋ `scripts/cost-guard-hook.mjs` | **0 秒（送出前）** | 常駐部署、無上限 `bq`、超肥追蹤檔、高單價 AI API、`>=3` 次 429 斷路 | `deny` 或 `force_ask` | 僅攔截經由 Antigravity 執行之工具呼叫 |
+| **雲端 0：配額硬煞車** | `check-env.mjs`（`quotaConsoleUrls`）＋ GCP Quota | **0 毫秒（超限拒收）** | `Vertex AI API` 每分鐘請求／詞元數 | 回傳 `429` 不計費 | 需至 GCP Console 依需求手動下調每分鐘上限 |
+| **雲端 A（快警報 2）：官方原生消費上限** | `spend-cap.mjs`（Cloud Billing Budgets REST API v1） | **數分鐘內**（快速毛額估算，非零毫秒） | 單專案 × 單服務（Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions） | 自動暫停該服務新請求，**不刪資料、不影響其他服務**，每月自動重置 | 僅支援 4 服務、僅月週期、僅 Google 直營標準帳單帳戶（不含經銷商帳戶）；觸發後 `ENFORCED` 狀態鎖定不可直接改金額 |
+| **雲端 B（快警報 1）：1–3 分鐘脈搏斷電** | `monitoring-guard.mjs` ＋ `billing-kill-switch-fn` | **1–3 分鐘** | 目標專案之 Vertex AI 詞元暴衝 ＋ HTTP `429` 風暴 | 發布 Monitoring v1.2 `open` 事件至 Pub/Sub，精準拔除**該失控專案**帳單 | 正常重度合法批次可能觸發誤拔（可隨時 `--disable`）；Alerting Policy 官方預告最快 2027/09/01 起微額計費 |
+| **雲端 C（慢警報兜底）：90% 抵免額熔斷** | `setup-killswitch.mjs` ＋ `billing-kill-switch-fn` | 數十分鐘至數小時 | **多專案共用抵免額池 ＋ 全部 GCP 服務**（支援 `custom` 起算日或 `month`） | 批次解除全部受保護專案帳單關聯（控制專案壓軸解綁） | 具計費遙測延遲，不防短時間瞬爆 |
 
-為補齊雲端計費遙測延遲的物理盲區，本外掛以單一政策模組（`scripts/cost-guard-policy.mjs`）串聯四道互補防線，覆蓋「巨量輸入評估、未 mock 測試迴圈、多代理／工具無窮迴圈、公開無上限部署、常駐跳表資源、高單價影片／批次／快取 API、BigQuery 全表掃描、同帳單裸奔專案」等 8 大風險：
+> ⚠️ **重要澄清：切勿依賴預付卡、虛擬卡或故意讓信用卡扣款失敗作為費用上限**
+> Google Cloud 自助帳單採事後扣款（Postpay），官方不支援預付卡與虛擬卡。即使帳單因扣款失敗遭暫停，已產生的超額費用仍屬於待清償欠款，且可能導致雲端資源於約 30 天後遭刪除並影響 Google 付款設定檔。請務必使用本外掛提供的官方 `Spend Cap`、配額上限、`Cloud Monitoring` 脈搏斷電與 90% 預算熔斷。
 
-| 防線層級 | 元件 | 防範風險 | 反應時機 |
+---
+
+## 2. 雲端 A：Google 官方原生消費上限（`Spend Cap`）
+
+透過 `skills/agy-agent-platform/scripts/spend-cap.mjs` 直接呼叫 Cloud Billing Budgets REST API v1（`https://billingbudgets.googleapis.com/v1`），無須部署任何 Cloud Function。
+
+### 2.1 官方支援之 4 項服務與 Cloud Billing Catalog Service ID
+
+| 腳本別名 | 服務名稱 | Cloud Billing Service ID | 對應 API |
 | :--- | :--- | :--- | :--- |
-| **1. 上雲前靜態體檢** | `skills/cost-audit/` ＋ `audit-project.mjs` | 工具無字數上限、評估預設開託管裁判、超肥追蹤檔、常駐部署設定、未 mock 雲端測試 | 寫碼與發版前 0-LLM 靜態掃描 |
-| **2. 本機事前硬擋** | 根目錄 `hooks.json` ＋ `scripts/cost-guard-hook.mjs`（`PreToolUse`） | 常駐基礎設施／無上限 Cloud Run 部署、無上限 `bq query`、超肥追蹤檔（`> 100 KB` 或單工具 `> 24,000` 字元）、高單價 AI API、危險設定寫入、全域 `>= 3` 次 `429` 斷路器 | 任何指令或設定寫入前即時攔截 |
-| **3. 雲端事前硬煞車** | `check-env.mjs`（`unprotectedBillingProjects` ＋ `quotaConsoleUrls`）＋ GCP `Vertex AI API` 配額上限 | 同帳單裸奔未受保護專案、任何程式迴圈在數分鐘內瞬時暴衝 | 超限當場拒收（不計費） |
-| **4. 雲端事後總斷電** | 90% 預算警報（`exclude-all-credits`）→ Pub/Sub → `billing-kill-switch-fn` | 跨日、跨週緩慢消耗抵免額至接近歸零 | 依 GCP 計費遙測延遲（數十分鐘至數小時） |
+| `vertex-ai` | Vertex AI / Agent Platform | `services/C7E2-9256-1C43` | `aiplatform.googleapis.com` |
+| `gemini-api` | Gemini API | `services/AEFD-7695-64FA` | `generativelanguage.googleapis.com` |
+| `cloud-run` | Cloud Run | `services/152E-C115-5142` | `run.googleapis.com` |
+| `cloud-run-functions` | Cloud Run functions | `services/29E7-DA93-CA13` | `cloudfunctions.googleapis.com` |
+
+### 2.2 API 結構與官方硬性限制
+* **單專案 × 單服務 × 月週期**：每筆 Spend Cap 預算只能指定 1 個專案（`projects/<PROJECT_NUMBER>`）、1 個符合資格服務、`calendarPeriod: "MONTH"`、`creditTypesTreatment: "EXCLUDE_ALL_CREDITS"`（扣除抵免額前之毛額估算），以及精確 3 條 `CURRENT_SPEND` 門檻（`0.5`、`0.8`、`1.0`），並啟用 `enableProjectLevelRecipients: true`（不可附帶 `pubsubTopic`）。
+* **多專案或多服務自動展開**：執行 `spend-cap.mjs --target-projects=p1,p2 --services=vertex-ai,gemini-api --amount=500` 時，腳本會自動為每個 `(專案, 服務)` 組合冪等建立或更新對應的獨立 Spend Cap。
+* **`ENFORCED` 鎖定與解除規則**：
+  * 當上限觸發且 `spendCap.outputState === "ENFORCED"` 時，API 禁止直接修改金額或刪除（會回傳 `FAILED_PRECONDITION`）。
+  * 必須先發送 `PATCH ...?updateMask=spendCap.inputState` 將 `spendCap.inputState` 設為 `"AWAITING_NEXT_PERIOD"`（可執行 `spend-cap.mjs --lift` 一鍵完成；若要同時調高金額可加 `--force-lift-first`）。
+  * 解除後當月剩餘期間恢復服務（依官方文件通常約 1 小時內完全生效），下個曆月自動恢復上限監控。
 
 ---
 
-## 2. 雲端熔斷架構（方案 A）
+## 3. 雲端 B：`Cloud Monitoring` 1–3 分鐘脈搏斷電
+
+透過 `skills/agy-agent-platform/scripts/monitoring-guard.mjs` 直接呼叫 Cloud Monitoring API v3（無須安裝 `gcloud beta` 元件），將分鐘級異常訊號串接至既有的 `billing-kill-switch` Pub/Sub 主題與 `billing-kill-switch-fn`。
 
 ```text
-[扣除抵免額前之原始用量達 90% (支援單一或多專案共用累計)] 
-    ↓ 
-[Cloud Billing 預算快訊 (exclude-all-credits, --filter-projects=projects/N1,projects/N2,...)] 
-    ↓ 透過 billing-budget-alert@system.gserviceaccount.com 發布事件
-[Cloud Pub/Sub 主題 (billing-kill-switch)] 
-    ↓ Eventarc / Pub/Sub 觸發執行
-[Cloud Run Function (billing-kill-switch-fn, Node.js 22 ES Module)] 
-    ↓ 以具備 roles/billing.projectManager 之服務帳戶批次呼叫 Cloud Billing API
-[所有受保護專案解除帳單關聯 (updateProjectBillingInfo -> billingAccountName: "")]
+[目標專案 5 分鐘滾動總計 (REDUCE_SUM)]
+  ├─ 條件 1: aiplatform.googleapis.com/publisher/online_serving/token_count > 2,000,000
+  └─ 條件 2: serviceruntime.googleapis.com/api/request_count (aiplatform, HTTP 429) > 50
+     ↓ 透過 service-<TARGET_NUM>@gcp-sa-monitoring-notification.iam.gserviceaccount.com
+[Cloud Pub/Sub 主題 (billing-kill-switch)]
+     ↓ Eventarc 觸發 (Cloud Monitoring Schema v1.2, incident.state === "open")
+[Cloud Run Function (billing-kill-switch-fn)]
+     ↓ 核對 TARGET_PROJECT_IDS 白名單，僅精準拔除失控專案（closed 事件絕不觸發）
+[失控目標專案解除帳單關聯 (updateProjectBillingInfo -> billingAccountName: "")]
 ```
 
-### 單一專案模式（預設）vs 多專案共用保護與獨立控制專案模式
-* **單一專案模式（預設）**：`deploy.sh`、`deploy.ps1` 與 `setup-killswitch.mjs` 預設將 Pub/Sub 與 Cloud Run Function 部署在您當前的目標專案中。當用量達到 90% 時，Cloud Run 函式會在 1 秒內執行完畢並將該專案帳單拔除（自殺式斷電），無須額外建立第二個 GCP 專案。
-* **多專案共用保護模式（多選目標專案）**：當使用者於 `ask_question` 勾選多個位於**同一帳單帳戶**下的專案（`--target-projects=<P1>,<P2>,...`）時，系統會建立 1 筆涵蓋全部勾選專案的共用 90% 預算（`--filter-projects=projects/N1,projects/N2,...`），並將環境變數 `TARGET_PROJECT_IDS`（以 `+` 串接，例如 `proj-a+proj-b`）寫入控制專案的 `billing-kill-switch-fn`。當合併用量達 90% 門檻時，函式會依序解除全部受保護專案的帳單關聯；若 `CONTROL_PROJECT_ID` 也在保護清單內，會安排在最後一個解綁，確保其餘同夥專案先行斷電。
-* **獨立控制專案模式（進階選用）**：可傳入 `--control-project=<CONTROL_PROJECT_ID>`（或腳本第二個參數），將 Pub/Sub 與 Cloud Run Function 集中部署於控制專案中，保護一組或多組目標專案。
-
-### 自動化 IAM 權限綁定（確保真能拔掉帳單）
-為避免常見的「收到通知卻因 `PERMISSION_DENIED` 拔不掉帳單」問題，本外掛部署腳本會自動完成以下授權。依 Cloud Billing 文件，解除帳單必須**同時**具備專案端與帳單帳戶端權限，因此**任一項授權失敗都會中止部署並顯示 gcloud 錯誤**，不會靜默略過：
-1. 授予預算通知服務代理 `billing-budget-alert@system.gserviceaccount.com` 對 `billing-kill-switch` 主題的 `roles/pubsub.publisher` 權限（失敗時預算通知送不到主題，熔斷不會觸發）。
-2. 授予執行 Cloud Run 函式的服務帳戶（預設為 `<CONTROL_PROJECT_NUMBER>-compute@developer.gserviceaccount.com`）對**每一個受保護目標專案**的 `roles/billing.projectManager`（專案帳單管理員）與 `roles/browser`（專案瀏覽者）權限。
-3. 授予該服務帳戶在帳單帳戶上的 `roles/billing.viewer`（帳單帳戶檢視者）權限。
-
-執行者本身需具備所有受保護目標專案 Owner（或 Project IAM Admin）及帳單帳戶 Billing Account Administrator 權限，才能完成上述授權。
-
-### 預算範圍與函式版本
-* **預算涵蓋所選全部受保護專案**：`setup-killswitch.mjs` 建立或更新預算時會驗證全部目標專案皆歸屬**同一個帳單帳戶**，並以 `--filter-projects=projects/<N1>,projects/<N2>,...` 明確限定範圍，確保觸發熔斷的花費與被拔除帳單的專案集合一致，不會因帳單帳戶下其他未勾選專案的花費而誤拔。未設專案過濾的舊版熔斷預算會被沿用並補上過濾條件。
-* **每個控制專案對應一組預算保護範圍**：主題與函式名稱固定，函式只認環境變數 `TARGET_PROJECT_IDS` / `TARGET_PROJECT_ID`。`setup-killswitch.mjs` 會在部署函式前先預檢預算：若同一主題上已存在與本次勾選完全不相交的既有預算，預設會中止以避免覆蓋（可加上 `--sync-targets` 強制更新範圍，或改用不同的 `--control-project` 隔離多組保護）。
-* **原始碼雜湊（`SOURCE_HASH`）**：部署時會將 `cloud-function/index.js` 與 `package.json` 的 SHA-256 前 12 碼寫入函式環境變數 `SOURCE_HASH`。`setup-killswitch.mjs` 偵測到雲端雜湊與本地不一致（或受保護專案清單變更）時會自動重新部署；`--dry-run-test` 在雜湊不一致時會拒絕執行，避免舊版函式把演練訊息當成真實警示而實際拔除帳單。
-* **解綁對象固定**：函式只會解除環境變數 `TARGET_PROJECT_IDS`（或向下相容 `TARGET_PROJECT_ID`）指定之專案帳單，Pub/Sub 訊息內容中的 `targetProjectId` / `targetProjectIds` 會被忽略。
-* **安全演練（Dry-Run）涵蓋全部目標專案**：觸發 `{"dryRun": true}` 時，函式會逐一檢查 `TARGET_PROJECT_IDS` 內每個受保護專案的 Cloud Billing API 讀取權限；任一專案失敗即回報錯誤。
+### 3.1 安全與成本防呆設計
+1. **建立通道先於綁定 IAM**：Google Cloud 會在目標專案首次建立 Pub/Sub Notification Channel 時自動佈建 `service-<TARGET_PROJECT_NUMBER>@gcp-sa-monitoring-notification.iam.gserviceaccount.com`。腳本會先建立／重用通道，再立刻授予該服務代理對控制專案主題的 `roles/pubsub.publisher` 權限。
+2. **只認 `state === "open"`，忽略 `closed`**：`cloud-function/index.js` 嚴格檢查 `payload.incident.state === 'open'`；當事件自動關閉（`autoClose: 1800s`）或恢復正常送出 `closed` 通知時，絕不會誤觸二度拔電。
+3. **白名單精準隔離**：函式預設（`MONITORING_UNLINK_SCOPE=incident_project`）僅解除 `incident.scoping_project_id` 對應且位於 `TARGET_PROJECT_IDS` 白名單內的單一失控專案，不波及同帳單下其他正常專案，並徹底忽略未列於白名單的偽造專案事件。
+4. **低基數 `REDUCE_SUM` 與費用透明**：兩項條件皆使用空 `groupByFields` 的 `REDUCE_SUM` 彙整為單一時間序列；GCP 平台系統指標目前免費擷取，Alerting Policy 計費依官方公告最快自 2027 年 9 月 1 日起開始計收（每條規則引用指標約 $0.35/月 ＋ 查詢 $0.50/百萬點）。
+5. **獨立使用（免 90% 預算）**：若只想啟用脈搏斷電而不建立 90% 預算，可先執行 `setup-killswitch.mjs --deploy-function-only` 部署 `billing-kill-switch-fn` 與 IAM，再執行 `monitoring-guard.mjs`。
 
 ---
 
-## 3. 抵免額查詢限制、多筆抵免額切換與幣別／週期規則
+## 4. 雲端 C：90% 抵免額自動熔斷架構（跨日全服務總兜底）
 
-### 3.1 為什麼必須以 `ask_question` 詢問抵免額總額？
-* Google Cloud Billing API 與 `gcloud billing` 目前**並未開放**查詢「促銷抵免額（Promotional Credits / Free Trial Credits）剩餘餘額」的 API 端點（僅能在 Google Cloud 網頁控制台「帳單 > 抵免額」查看）。
-* 因此，設定預算前必須透過 `ask_question` 讓使用者確認並輸入抵免額總額，嚴禁硬編碼預設金額。
+```text
+[扣除抵免額前之原始用量達 90% (支援單一或多專案共用累計)]
+    ↓
+[Cloud Billing 預算快訊 (exclude-all-credits, --filter-projects=projects/N1,projects/N2,...)]
+    ↓ 透過 billing-budget-alert@system.gserviceaccount.com 發布事件
+[Cloud Pub/Sub 主題 (billing-kill-switch)]
+    ↓ Eventarc / Pub/Sub 觸發執行
+[Cloud Run Function (billing-kill-switch-fn, Node.js 22 ES Module)]
+    ↓ 以具備 roles/billing.projectManager 之服務帳戶批次呼叫 Cloud Billing API
+[所有受保護專案解除帳單關聯 (控制專案壓軸解綁)]
+```
 
-### 3.2 預算計算起點與週期選擇：從設定當日起算（`custom` / `--start-date`）vs 每月重置（`month`）
-* **`--period=custom`（預設推薦，自動套用 `--start-date=<YYYY-MM-DD>`）**：當啟用 `--credit-types-treatment=exclude-all-credits` 時，若使用 `year` 或 `month` 週期，Google Cloud 會回溯計算該年度（1/1 起）或當月（1 號起）所有已消耗掉的歷史抵免額；若歷史消耗早已超過目前剩餘抵免額的 90%，會導致預算建立當下立即誤發 90% 警告信。使用 `--start-date` 從設定當日起算，僅追蹤**設定日起之新增消耗**，讓使用者直接輸入「目前剩餘的可用抵免額總額」，在真正消耗達 90% 時才寄發唯一一封警告信並執行熔斷。
-* **`--period=month`（適合當月尚無歷史消耗之每月固定配額）**：Google One AI Pro 每月發放 10 美元（USD 10）GCP 抵免額，選用 `month` 可在每月初自動歸零重新計算當月 90% 門檻。
+### 4.1 自動化 IAM 權限綁定（確保真能拔掉帳單）
+任一項授權失敗都會立即中止部署並顯示錯誤：
+1. 預算通知服務代理 `billing-budget-alert@system.gserviceaccount.com` 取得控制專案 `billing-kill-switch` 主題的 `roles/pubsub.publisher`。
+2. 函式執行服務帳戶（預設 `<CONTROL_PROJECT_NUMBER>-compute@developer.gserviceaccount.com`）取得**每一個受保護目標專案**的 `roles/billing.projectManager` 與 `roles/browser`。
+3. 該服務帳戶取得帳單帳戶的 `roles/billing.viewer`。
 
-### 3.3 多筆抵免額（Multiple Credits）會自動切換嗎？
-* **會自動切換**，前提是滿足以下三項條件：
-  1. **歸屬同一帳單帳戶（Billing Account）**：所有抵免額皆掛在目標專案所綁定的同一個帳單帳戶下。當第一筆抵免額扣完歸零時，Google Cloud Billing 會自動無縫接續扣抵下一筆（系統預設優先扣除最快到期或適用範圍較窄之抵免額）。
-  2. **適用產品範圍（Scope）相符**：每筆抵免額的適用範圍皆須涵蓋您使用的服務（如 Vertex AI / Gemini API）。
-  3. **處於有效期限內（Active）**：抵免額尚未過期。
-
-### 3.4 幣別自動對齊與 `--credit-types-treatment=exclude-all-credits`
-* **幣別對齊（Currency Code）**：Google Cloud 要求預算幣別必須與帳單帳戶綁定幣別一致。`check-env.mjs` 與 `setup-killswitch.mjs` 會透過 `gcloud billing accounts describe` 自動偵測 `currencyCode`（如 `TWD` 或 `USD`）並自動套用。
-* **排除抵免額折抵計算（`exclude-all-credits`）**：GCP 預算預設為 `include-all-credits`（淨成本 = 原始費用 - 抵免額），這會導致在抵免額扣光前預算消耗永遠顯示為 `0`。本外掛強制設定 `--credit-types-treatment=exclude-all-credits`，直接追蹤**扣除抵免額前的原始累計用量**，確保在抵免額本身消耗達 90% 時即刻觸發熔斷。
+### 4.2 抵免額查詢限制、計算區間與 `SOURCE_HASH`
+* **必須透過 `ask_question` 詢問抵免額總額**：Google Cloud Billing API 未開放查詢促銷抵免額（Promotional Credits）餘額，嚴禁硬編碼預設金額。
+* **`--period=custom`（預設推薦）vs `--period=month`**：因強制開啟 `exclude-all-credits`，使用 `custom`（自動帶入今日 `--start-date`）可排除歷史已用完的抵免額；若當月尚無歷史消耗（如每月固定配額）可選 `month`。
+* **原始碼雜湊（`SOURCE_HASH`）**：每次部署將 `cloud-function/index.js` 與 `package.json` 的 SHA-256 前 12 碼寫入 `SOURCE_HASH`；`monitoring-guard.mjs` 與 `--dry-run-test` 都會先檢查雲端雜湊是否與本地一致，防止舊版函式無法辨識 `dryRun` 或 Monitoring Schema 1.2。
 
 ---
 
-## 4. 安全演練測試、緊急處置與手動復原
+## 5. 安全演練、緊急止血與復原指令速查
 
 ### 安全演練測試（Dry-Run Verification）
-部署完成後，可隨時執行以下指令發送測試訊息，驗證 Cloud Run 函式能否正常讀取所有受保護專案的帳單狀態（不會實際拔除帳單）：
 ```bash
 node skills/agy-agent-platform/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
 ```
 
 ### 緊急手動熔斷（立刻止血）
-若發現異常消耗，可直接在終端機針對個別或全部專案執行解除帳單關聯：
 ```bash
 gcloud billing projects unlink <TARGET_PROJECT_ID>
 ```
 
-### 手動復原（重新啟用專案）或一鍵重啟帳單並取消熔斷（自費繼續執行）
-* **僅重新連結帳單（保留原 90% 熔斷保護）**：當下個月新的抵免額發放或補充抵免額後，依序為需要恢復的每個受保護專案重新連結帳單：
+### 復原與解除防護指令
+* **解除官方原生 `Spend Cap` 當月鎖定**（設為 `AWAITING_NEXT_PERIOD`，下月自動重啟）：
+  ```bash
+  node skills/agy-agent-platform/scripts/spend-cap.mjs --lift --target-projects=<PROJECT_1>,<PROJECT_2> --billing-account=<BILLING_ACCOUNT_ID>
+  ```
+* **暫停／重新啟用／刪除 `Cloud Monitoring` 1–3 分鐘脈搏斷電警報**：
+  ```bash
+  node skills/agy-agent-platform/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
+  node skills/agy-agent-platform/scripts/monitoring-guard.mjs --enable --target-projects=<PROJECT_1>,<PROJECT_2>
+  node skills/agy-agent-platform/scripts/monitoring-guard.mjs --delete --target-projects=<PROJECT_1>,<PROJECT_2>
+  ```
+* **僅重新連結帳單（保留原 90% 熔斷保護）**：
   ```bash
   gcloud billing projects link <TARGET_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
   ```
-* **重啟指定專案帳單並取消熔斷（改為自費執行，支援多專案部分解除或全部解除）**：
+* **重啟指定專案帳單並取消 90% 熔斷（改為自費執行，支援部分或全部解除）**：
   ```bash
   node skills/agy-agent-platform/scripts/setup-killswitch.mjs --resume-billing --target-projects=<PROJECT_1>,<PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
   ```
-  腳本會依序執行：
-  1. 先撤銷所選專案對熔斷函式服務帳戶的 `roles/billing.projectManager`（與非控制專案之 `roles/browser`），防止重啟當下因舊警示重送瞬間再次斷電。
-  2. 為所選專案重新連結帳單帳戶；若控制專案帳單仍處於停用狀態，會自動切換至剛啟用帳單的目標專案作為預算 API 配額專案（`--billing-project`）。
-  3. 依每筆既有預算的實際 `budgetFilter.projects` 範圍精準移除已取消熔斷的專案，並顯式保留原本的 `--credit-types-treatment`（如 `exclude-all-credits`）與計算區間（`--start-date`／`--calendar-period`）；若某筆預算已無任何剩餘專案，則自動刪除。
-  4. 若仍有剩餘受保護專案且控制專案帳單啟用，自動重新部署 `billing-kill-switch-fn` 縮減 `TARGET_PROJECT_IDS`；若全部受保護專案皆已取消熔斷，則一併刪除 `billing-kill-switch-fn` 與帳單帳戶 `roles/billing.viewer`。
-
-重新連結後，專案的 API 呼叫會在數分鐘內自動恢復正常。
+  腳本依安全順序執行：撤銷目標專案拔電 IAM → 重新連結帳單 → 精準縮減／刪除預算（保留 `exclude-all-credits` 與原區間）→ 更新或刪除 `billing-kill-switch-fn`。重新連結後 API 呼叫通常在數分鐘內恢復正常。

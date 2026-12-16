@@ -3,11 +3,12 @@
 當啟用本外掛或執行 Agent Platform 相關操作時，人工智慧（AI）代理必須嚴格遵守以下準則：
 
 ## 1. 抵免額優先與零刷卡保障
-* 代理在引導使用者進行雲端專案設定時，必須優先確認專案抵免額狀態與 90% 雲端自動熔斷機制是否已部署。
+* 代理在引導使用者進行雲端專案設定時，必須優先確認專案抵免額狀態與雲端防刷卡保護（官方原生 `Spend Cap`、`Cloud Monitoring` 1–3 分鐘脈搏斷電、90% 雲端自動熔斷）是否已部署，並透過多選 `ask_question` 讓使用者自由選擇欲啟用的雲端防護層組合。
 * **目標專案選擇必須使用多選**：透過 `ask_question` 詢問使用者保護目標時，必須設定 `"is_multi_select": true`，題幹固定使用 `請選擇要設定 Agent Platform 90% 自動熔斷保護的目標 Google Cloud 專案`，且**不得**在題幹中寫死特定模型版本或世代名稱。
-* **嚴禁猜測或硬編碼抵免額金額**：由於 Google Cloud API 未開放查詢促銷抵免額（Promotional Credits）餘額，代理在建立或更新 90% 預算警報前，**必須強制呼叫 `ask_question` 工具（JSON 格式）** 詢問使用者目前的可用抵免額總額（`options` 至少需提供 2 個非金額之功能性輔助選項，**嚴禁傳入空陣列 `[]` 以免觸發工具參數驗證錯誤，亦嚴禁列出預設金額選項以免誤導使用者**，應引導使用者於自訂輸入欄直接輸入數字），同時自動偵測帳單帳戶綁定幣別（`currencyCode`）與啟用 `--credit-types-treatment=exclude-all-credits`。
-* 若發生 `BILLING_DISABLED`、`Billing not enabled` 或 `403 Quota exceeded` 等錯誤，代表已觸發 90% 自動熔斷防刷卡保護，代理應主動向使用者說明，**嚴禁**私自嘗試重新綁定帳單或重試耗費大量 Token 的高成本操作。
-* **重啟帳單並取消熔斷必須多選且確認自費風險**：僅當使用者明確要求重啟專案帳單、取消熔斷或自費繼續執行時，代理始可協助解除保護；執行前**必須強制呼叫 `ask_question`** 並設定 `"is_multi_select": true` 讓使用者多選目標專案，同時附上單選確認題告知超過抵免額將直接由綁定帳單帳戶自費扣款，確認後始可執行 `--resume-billing`。
+* **嚴禁猜測或硬編碼金額（適用 90% 預算與 Spend Cap）**：由於 Google Cloud API 未開放查詢促銷抵免額（Promotional Credits）餘額，代理在建立或更新 90% 預算警報或官方原生 `Spend Cap` 月上限前，**必須強制呼叫 `ask_question` 工具（JSON 格式）** 詢問使用者金額（`options` 至少需提供 2 個非金額之功能性輔助選項，**嚴禁傳入空陣列 `[]` 以免觸發工具參數驗證錯誤，亦嚴禁列出預設金額選項以免誤導使用者**，應引導使用者於自訂輸入欄直接輸入數字），同時自動偵測帳單帳戶綁定幣別（`currencyCode`）與啟用 `exclude-all-credits` / `EXCLUDE_ALL_CREDITS`。
+* 若發生 `BILLING_DISABLED`、`Billing not enabled` 或 `403 Quota exceeded` 等錯誤，代表已觸發雲端自動熔斷（90% 預算或 1–3 分鐘脈搏斷電）或官方 `Spend Cap` 鎖定，代理應主動向使用者說明，**嚴禁**私自嘗試重新綁定帳單、解除 `Spend Cap` 或重試耗費大量 Token 的高成本操作。
+* **重啟帳單並取消熔斷必須多選且確認自費風險**：僅當使用者明確要求重啟專案帳單、取消熔斷、解除 `Spend Cap` 或自費繼續執行時，代理始可協助解除保護；重啟帳單前**必須強制呼叫 `ask_question`** 並設定 `"is_multi_select": true` 讓使用者多選目標專案，同時附上單選確認題告知超過抵免額將直接由綁定帳單帳戶自費扣款，確認後始可執行 `--resume-billing`（若為官方 `Spend Cap` 鎖定，需以 `spend-cap.mjs --lift` 將 `spendCap.inputState` 改為 `AWAITING_NEXT_PERIOD`）。
+* **嚴禁建議以預付卡、虛擬卡或扣款失敗作為費用上限**：Google Cloud 自助帳單採事後扣款（Postpay），不支援預付卡與虛擬卡；即便扣款失敗遭暫停帳單帳戶，已產生的超額費用仍屬於待清償欠款且可能影響資源保留與付款設定檔，代理不得提出此類錯誤建議。
 
 ## 2. 跨平台環境相容性（Windows & macOS）
 * 進行環境偵測與 gcloud 安裝指引時，必須主動識別作業系統（Windows / macOS / Linux），並提供該平台專屬的黃金路徑（如 Windows 的 winget 或官方安裝包、macOS 的 Homebrew 或 curl 腳本）。
