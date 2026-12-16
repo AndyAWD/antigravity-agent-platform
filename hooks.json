@@ -1,5 +1,12 @@
 {
   "cost-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/cost-audit.mjs --hook",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",

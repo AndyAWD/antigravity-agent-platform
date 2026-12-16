@@ -8,7 +8,8 @@ import {
   COST_GUARD_THRESHOLDS,
   HIGH_COST_AI_API_PATTERNS,
   MANAGED_EVAL_METRICS,
-  MANAGED_METRIC_SET
+  MANAGED_METRIC_SET,
+  inspectCodeRiskFindings
 } from './cost-guard-policy.mjs';
 
 export const DEFAULT_THRESHOLDS = COST_GUARD_THRESHOLDS;
@@ -896,6 +897,25 @@ function collectWrittenTextFromArgs(args) {
 }
 
 /**
+ * 檢核待寫入之程式碼檔是否存在高成本風險（無上限工具傾倒、高單價 AI API、未 mock 的真實雲端測試）。
+ */
+export function inspectCodeWriteRisks(targetPath, writtenText, options = {}) {
+  if (!targetPath || !writtenText) {
+    return [];
+  }
+  const cwd = options.cwd || '';
+  const relPath =
+    cwd && path.isAbsolute(targetPath)
+      ? path.relative(cwd, targetPath).replace(/\\/g, '/')
+      : String(targetPath).replace(/\\/g, '/');
+  const findings = inspectCodeRiskFindings(relPath, writtenText, {
+    thresholds: options.thresholds,
+    existingContent: options.existingContent
+  });
+  return findings.map((f) => `${path.basename(targetPath)}：${f.message}（${f.recommendation}）`);
+}
+
+/**
  * 評估 PreToolUse 掛鉤輸入並回傳嚴格符合 protojson 的決策物件（僅含 decision 與可選 reason）。
  */
 export function evaluatePreToolUse(payload, options = {}) {
@@ -911,7 +931,7 @@ export function evaluatePreToolUse(payload, options = {}) {
   const args = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
   const cwd = payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : '') || process.cwd();
 
-  // 閘門 D：危險設定檔寫入守門（eval_config.yaml、apphosting.yaml、deploy*.sh、*.tf 等）
+  // 閘門 D：危險設定檔與高成本程式碼寫入守門
   if (
     toolName === 'write_file' ||
     toolName === 'edit_file' ||
@@ -928,6 +948,37 @@ export function evaluatePreToolUse(payload, options = {}) {
         reason: `[Cost Guard 費用防呆｜設定檔警示] 偵測到高成本風險設定：\n- ${configRisks.join('\n- ')}\n請確認是否確實需要寫入。`
       };
     }
+
+    // 局部編輯時載入原檔內容以辨識是否已具備字數上限或 mock 護欄（覆寫整檔則只檢查新內容）
+    const isPartialEdit =
+      toolName === 'edit_file' ||
+      toolName === 'replace_file_content' ||
+      toolName === 'multi_replace_file_content' ||
+      Boolean(args.Append || args.append);
+    let existingContent = '';
+    if (isPartialEdit && targetPath) {
+      const resolvedTarget = path.isAbsolute(targetPath) ? targetPath : path.resolve(cwd, targetPath);
+      try {
+        if (fsImpl.existsSync(resolvedTarget)) {
+          existingContent = fsImpl.readFileSync(resolvedTarget, 'utf8');
+        }
+      } catch {
+        existingContent = '';
+      }
+    }
+
+    const codeRisks = inspectCodeWriteRisks(targetPath, writtenText, {
+      cwd,
+      thresholds,
+      existingContent
+    });
+    if (codeRisks.length > 0) {
+      return {
+        decision: 'force_ask',
+        reason: `[Cost Guard 費用防呆｜程式碼警示] 偵測到潛在雲端爆帳程式碼模式：\n- ${codeRisks.join('\n- ')}\n請確認已設定上限、TTL 或 mock 閘門後再繼續寫入。`
+      };
+    }
+
     return { decision: 'allow' };
   }
 

@@ -1,7 +1,9 @@
 /**
  * antigravity-agent-platform 單一真相來源費用防呆政策（共用模組）
- * 供 check-env.mjs、cost-guard-hook.mjs 與 skills/cost-audit/scripts/audit-project.mjs 共享。
+ * 供 check-env.mjs、cost-guard-hook.mjs 與 scripts/cost-audit.mjs 共享。
  */
+
+import path from 'node:path';
 
 export const COST_GUARD_THRESHOLDS = Object.freeze({
   maxTraceFileBytes: 100 * 1024, // 100 KB
@@ -10,7 +12,10 @@ export const COST_GUARD_THRESHOLDS = Object.freeze({
   http429WindowMs: 15 * 60 * 1000, // 15 minutes cooldown window
   transcriptTailBytes: 256 * 1024,
   transcriptRecentLines: 20,
-  recommendedCloudRunMaxInstances: 5
+  recommendedCloudRunMaxInstances: 5,
+  sessionAuditMaxFiles: 2000,
+  sessionAuditMaxDurationMs: 400,
+  sessionAuditMaxFindingsInNotice: 8
 });
 
 /**
@@ -92,6 +97,132 @@ export const HIGH_COST_AI_API_PATTERNS = Object.freeze([
     risk: '單次影片生成或批量作業費用顯著高於單筆文字推理，請確認筆數與單價。'
   }
 ]);
+
+export const CODE_EXTENSIONS = new Set(['.py', '.js', '.mjs', '.cjs', '.ts', '.tsx']);
+export const TEST_FILE_REGEX = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.test\.|\.spec\.|_test\.py$|test_[^/]+\.py$)/i;
+export const UNIT_TEST_FILENAME_REGEX = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py|[^/]+\.(?:test|spec)\.[cm]?[jt]sx?)$/i;
+export const TOOL_OR_AGENT_FILE_REGEX = /(?:^|\/)(?:agents?|tools?)\/|tool[^/]*\.(?:py|[cm]?js|ts)$/i;
+export const PRETTY_TOOL_DUMP_REGEX =
+  /\b(?:model_dump_json\s*\([^)]*indent\s*=|json\.dumps\s*\([^)]*indent\s*=|JSON\.stringify\s*\([^,]+,\s*null\s*,\s*[1-9])/;
+export const TOOL_CAP_GUARD_REGEX = /\b(?:max_chars|MAX_CHARS|maxChars|MAX_TOOL|truncate|cap_json|HARD_LIMIT)\b/i;
+export const LIVE_LLM_SDK_REGEX =
+  /\b(?:genai\.Client\s*\(|vertexai\.init\s*\(|GenerativeModel\s*\(|generate_content\s*\(|PredictionServiceClient\s*\()/;
+export const TEST_MOCK_OR_GATE_REGEX =
+  /\b(?:mock|Mock|MagicMock|AsyncMock|monkeypatch|patch|stub|fake|skipif|pytest\.mark\.skip|RUN_LIVE|LIVE_TEST|INTEGRATION_TEST)\b/i;
+export const COST_GUARD_INTERNAL_FILE_REGEX = /(?:^|\/)scripts\/cost-(?:guard-policy|guard-hook|audit)\.mjs$/i;
+
+export function findLineNumber(text, matchIndex) {
+  if (matchIndex < 0) {
+    return 1;
+  }
+  return text.slice(0, matchIndex).split(/\r?\n/).length;
+}
+
+export function stripCodeCommentLines(text, ext) {
+  if (!text || typeof text !== 'string') {
+    return '';
+  }
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (ext === '.py' && trimmed.startsWith('#')) {
+        return '';
+      }
+      if ((ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.ts' || ext === '.tsx') && trimmed.startsWith('//')) {
+        return '';
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+/**
+ * 檢查單一程式碼檔（或待寫入片段）之 3 類常見成本風險：
+ * 1) 工具／代理檔使用美化縮排傾倒 JSON 卻無字數上限保護
+ * 2) 非測試檔直接呼叫高單價／持續計費 AI API（EvaluateInstances / Context Caching / Veo / Batch）
+ * 3) 單元測試檔直接呼叫真實模型 SDK 卻無 mock 或環境變數閘門
+ */
+export function inspectCodeRiskFindings(relPath, rawCode, options = {}) {
+  const findings = [];
+  if (!relPath || !rawCode || typeof rawCode !== 'string') {
+    return findings;
+  }
+
+  const normalizedPath = String(relPath).replace(/\\/g, '/');
+  const ext = path.extname(normalizedPath).toLowerCase();
+  if (!CODE_EXTENSIONS.has(ext)) {
+    return findings;
+  }
+
+  const thresholds = { ...COST_GUARD_THRESHOLDS, ...(options.thresholds || {}) };
+  const activeCode = stripCodeCommentLines(rawCode, ext);
+  if (!activeCode.trim()) {
+    return findings;
+  }
+
+  const existingActive =
+    typeof options.existingContent === 'string' && options.existingContent
+      ? stripCodeCommentLines(options.existingContent, ext)
+      : '';
+  const combinedActive = existingActive ? `${existingActive}\n${activeCode}` : activeCode;
+  const isTestFile = TEST_FILE_REGEX.test(normalizedPath);
+
+  // 1) 工具／代理檔內使用美化縮排傾倒 JSON 且缺少字數上限保護（排除純 CLI scripts/ 目錄）
+  const isToolOrAgentFile =
+    TOOL_OR_AGENT_FILE_REGEX.test(normalizedPath) && !isTestFile && !/^scripts\//i.test(normalizedPath);
+  if (isToolOrAgentFile) {
+    const match = PRETTY_TOOL_DUMP_REGEX.exec(activeCode);
+    if (match && !TOOL_CAP_GUARD_REGEX.test(combinedActive)) {
+      findings.push({
+        id: 'unbounded_pretty_tool_dump',
+        severity: 'medium',
+        category: 'tool_payload_bloat',
+        file: normalizedPath,
+        line: findLineNumber(activeCode, match.index),
+        message: `工具／代理檔案使用美化縮排序列化 JSON（${match[0].slice(0, 40)}），且未偵測到字數上限截斷常數`,
+        recommendation: `建議改用緊湊 JSON（移除 indent）並於工具回傳出口強制加入 <= ${thresholds.maxSingleToolChars.toLocaleString('en-US')} 字元硬上限。`
+      });
+    }
+  }
+
+  // 2) 非測試檔直接呼叫高單價／持續計費 AI API（排除本外掛自身定義檔）
+  const isCostGuardInternal = COST_GUARD_INTERNAL_FILE_REGEX.test(normalizedPath);
+  if (!isTestFile && !isCostGuardInternal) {
+    for (const rule of HIGH_COST_AI_API_PATTERNS) {
+      const match = activeCode.match(rule.pattern);
+      if (match) {
+        findings.push({
+          id: `high_cost_api_${rule.id}`,
+          severity: 'medium',
+          category: 'high_cost_ai_api',
+          file: normalizedPath,
+          line: findLineNumber(activeCode, match.index || 0),
+          message: `程式碼呼叫高單價或持續計費介面：${rule.label}（${match[0]}）`,
+          recommendation: `${rule.risk} 請確認已設定筆數限制、TTL（快取）或明確的人工開關。`
+        });
+      }
+    }
+  }
+
+  // 3) 單元測試檔直接呼叫真實模型 SDK 但未見 mock 或 live-test 閘門
+  if (UNIT_TEST_FILENAME_REGEX.test(normalizedPath)) {
+    const liveSdkMatch = activeCode.match(LIVE_LLM_SDK_REGEX);
+    if (liveSdkMatch && !TEST_MOCK_OR_GATE_REGEX.test(combinedActive)) {
+      findings.push({
+        id: 'unmocked_live_llm_test',
+        severity: 'medium',
+        category: 'live_api_in_tests',
+        file: normalizedPath,
+        line: findLineNumber(activeCode, liveSdkMatch.index || 0),
+        message: `測試檔出現真實模型呼叫特徵（${liveSdkMatch[0]}），且未偵測到 mock 或環境變數開關`,
+        recommendation: '日常單元測試應改用 mock 或加上環境變數閘門（如 RUN_LIVE_LLM=1），避免每次跑 pytest / npm test 產生雲端帳單。'
+      });
+    }
+  }
+
+  return findings;
+}
 
 /**
  * 產生 Google Cloud Console Vertex AI 配額設定頁面直達連結

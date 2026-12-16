@@ -4,14 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  CODE_EXTENSIONS,
   COST_GUARD_THRESHOLDS,
-  HIGH_COST_AI_API_PATTERNS
-} from '../../../scripts/cost-guard-policy.mjs';
+  inspectCodeRiskFindings
+} from './cost-guard-policy.mjs';
 import {
   extractManagedMetricsFromYaml,
   findMaxToolResponseChars,
   inspectConfigWriteRisks
-} from '../../../scripts/cost-guard-hook.mjs';
+} from './cost-guard-hook.mjs';
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -30,16 +31,19 @@ const IGNORED_DIRS = new Set([
   '.google-agents-cli'
 ]);
 
-const CODE_EXTENSIONS = new Set(['.py', '.js', '.mjs', '.cjs', '.ts', '.tsx']);
 const CONFIG_NAME_REGEX = /^(?:eval[_-]?config\.ya?ml|apphosting\.ya?ml|service\.ya?ml|cloudrun.*\.ya?ml|cloudbuild.*\.ya?ml|deploy.*\.(?:sh|ps1)|.+\.tf)$/i;
-const TEST_FILE_REGEX = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.test\.|\.spec\.|_test\.py$|test_[^/]+\.py$)/i;
-const UNIT_TEST_FILENAME_REGEX = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py|[^/]+\.(?:test|spec)\.[cm]?[jt]sx?)$/i;
+const SEVERITY_RANK = Object.freeze({ high: 0, medium: 1, info: 2 });
 
-function walkProjectFiles(rootDir, { maxFiles = 2000, fsImpl = fs } = {}) {
+function walkProjectFiles(rootDir, { maxFiles = 2000, deadlineMs = 0, nowFn = Date.now, fsImpl = fs } = {}) {
   const results = [];
   const queue = [rootDir];
+  let truncatedByTimeBudget = false;
 
   while (queue.length > 0 && results.length < maxFiles) {
+    if (deadlineMs > 0 && nowFn() >= deadlineMs) {
+      truncatedByTimeBudget = true;
+      break;
+    }
     const currentDir = queue.shift();
     let entries;
     try {
@@ -50,6 +54,10 @@ function walkProjectFiles(rootDir, { maxFiles = 2000, fsImpl = fs } = {}) {
 
     for (const entry of entries) {
       if (results.length >= maxFiles) {
+        break;
+      }
+      if (deadlineMs > 0 && nowFn() >= deadlineMs) {
+        truncatedByTimeBudget = true;
         break;
       }
       const fullPath = path.join(currentDir, entry.name);
@@ -63,34 +71,11 @@ function walkProjectFiles(rootDir, { maxFiles = 2000, fsImpl = fs } = {}) {
       }
     }
   }
-  return results;
-}
-
-function findLineNumber(text, matchIndex) {
-  if (matchIndex < 0) {
-    return 1;
-  }
-  return text.slice(0, matchIndex).split(/\r?\n/).length;
+  return { files: results, truncatedByTimeBudget };
 }
 
 function normalizeRelPath(rootDir, filePath) {
   return path.relative(rootDir, filePath).replace(/\\/g, '/');
-}
-
-function stripCommentLines(text, ext) {
-  return text
-    .split(/\r?\n/)
-    .map((line) => {
-      const trimmed = line.trim();
-      if (ext === '.py' && trimmed.startsWith('#')) {
-        return '';
-      }
-      if ((ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.ts' || ext === '.tsx') && trimmed.startsWith('//')) {
-        return '';
-      }
-      return line;
-    })
-    .join('\n');
 }
 
 /**
@@ -100,16 +85,29 @@ export function auditProject(targetDir, options = {}) {
   const rootDir = path.resolve(targetDir || process.cwd());
   const thresholds = { ...COST_GUARD_THRESHOLDS, ...(options.thresholds || {}) };
   const fsImpl = options.fsImpl || fs;
+  const nowFn = options.nowFn || Date.now;
+  const maxDurationMs = typeof options.maxDurationMs === 'number' && options.maxDurationMs > 0 ? options.maxDurationMs : 0;
+  const deadlineMs = maxDurationMs > 0 ? nowFn() + maxDurationMs : 0;
 
   const findings = [];
-  const files = walkProjectFiles(rootDir, { maxFiles: options.maxFiles || 2000, fsImpl });
+  const walked = walkProjectFiles(rootDir, {
+    maxFiles: options.maxFiles || thresholds.sessionAuditMaxFiles || 2000,
+    deadlineMs,
+    nowFn,
+    fsImpl
+  });
+  let truncatedByTimeBudget = walked.truncatedByTimeBudget;
   let scannedFiles = 0;
 
-  for (const filePath of files) {
+  for (const filePath of walked.files) {
+    if (deadlineMs > 0 && nowFn() >= deadlineMs) {
+      truncatedByTimeBudget = true;
+      break;
+    }
+
     const relPath = normalizeRelPath(rootDir, filePath);
     const baseName = path.basename(filePath);
     const ext = path.extname(filePath).toLowerCase();
-    const isTestFile = TEST_FILE_REGEX.test(relPath);
 
     let stat;
     try {
@@ -200,7 +198,7 @@ export function auditProject(targetDir, options = {}) {
       continue;
     }
 
-    // 3. 檢查程式碼檔（工具回傳膨脹、高單價 AI API、未 mock 的真實雲端測試）
+    // 3. 檢查程式碼檔（共用政策：工具回傳膨脹、高單價 AI API、未 mock 的真實雲端測試）
     if (!CODE_EXTENSIONS.has(ext)) {
       continue;
     }
@@ -211,73 +209,20 @@ export function auditProject(targetDir, options = {}) {
     } catch {
       continue;
     }
-    const activeCode = stripCommentLines(rawCode, ext);
 
-    // 3a. 工具／代理檔內使用美化縮排傾倒 JSON 且同檔缺少字數上限保護（排除純 CLI scripts/ 目錄）
-    const isToolOrAgentFile =
-      /(?:^|\/)(?:agents?|tools?)\/|tool[^/]*\.(?:py|[cm]?js|ts)$/i.test(relPath) &&
-      !isTestFile &&
-      !/^scripts\//i.test(relPath);
-    if (isToolOrAgentFile) {
-      const prettyDumpRegex = /\b(?:model_dump_json\s*\([^)]*indent\s*=|json\.dumps\s*\([^)]*indent\s*=|JSON\.stringify\s*\([^,]+,\s*null\s*,\s*[1-9])/g;
-      const hasCapGuard = /\b(?:max_chars|MAX_CHARS|maxChars|MAX_TOOL|truncate|cap_json|HARD_LIMIT)\b/i.test(activeCode);
-      const match = prettyDumpRegex.exec(activeCode);
-      if (match && !hasCapGuard) {
-        findings.push({
-          id: 'unbounded_pretty_tool_dump',
-          severity: 'medium',
-          category: 'tool_payload_bloat',
-          file: relPath,
-          line: findLineNumber(activeCode, match.index),
-          message: `工具／代理檔案使用美化縮排序列化 JSON（${match[0].slice(0, 40)}），且同檔未偵測到字數上限截斷常數`,
-          recommendation: `建議改用緊湊 JSON（移除 indent）並於工具回傳出口強制加入 <= ${thresholds.maxSingleToolChars.toLocaleString('en-US')} 字元硬上限。`
-        });
-      }
-    }
-
-    // 3b. 非測試檔直接呼叫高單價／持續計費 AI API（排除本外掛自身定義檔）
-    const isCostGuardInternal = /(?:^|\/)scripts\/cost-guard-(?:policy|hook)\.mjs$/i.test(relPath);
-    if (!isTestFile && !isCostGuardInternal) {
-      for (const rule of HIGH_COST_AI_API_PATTERNS) {
-        const match = activeCode.match(rule.pattern);
-        if (match) {
-          findings.push({
-            id: `high_cost_api_${rule.id}`,
-            severity: 'medium',
-            category: 'high_cost_ai_api',
-            file: relPath,
-            line: findLineNumber(activeCode, match.index || 0),
-            message: `程式碼呼叫高單價或持續計費介面：${rule.label}（${match[0]}）`,
-            recommendation: `${rule.risk} 請確認已設定筆數限制、TTL（快取）或明確的人工開關。`
-          });
-        }
-      }
-    }
-
-    // 3c. 單元測試檔（test_*.py / *_test.py / *.test.*）直接呼叫真實模型 SDK 但未見 mock 或 live-test 閘門
-    if (UNIT_TEST_FILENAME_REGEX.test(relPath)) {
-      const liveSdkMatch = activeCode.match(
-        /\b(?:genai\.Client\s*\(|vertexai\.init\s*\(|GenerativeModel\s*\(|generate_content\s*\(|PredictionServiceClient\s*\()/
-      );
-      if (liveSdkMatch) {
-        const hasMockOrGate =
-          /\b(?:mock|Mock|MagicMock|AsyncMock|monkeypatch|patch|stub|fake|skipif|pytest\.mark\.skip|RUN_LIVE|LIVE_TEST|INTEGRATION_TEST)\b/i.test(
-            activeCode
-          );
-        if (!hasMockOrGate) {
-          findings.push({
-            id: 'unmocked_live_llm_test',
-            severity: 'medium',
-            category: 'live_api_in_tests',
-            file: relPath,
-            line: findLineNumber(activeCode, liveSdkMatch.index || 0),
-            message: `測試檔出現真實模型呼叫特徵（${liveSdkMatch[0]}），且同檔未偵測到 mock 或環境變數開關`,
-            recommendation: '日常單元測試應改用 mock 或加上環境變數閘門（如 RUN_LIVE_LLM=1），避免每次跑 pytest / npm test 產生雲端帳單。'
-          });
-        }
-      }
+    const codeFindings = inspectCodeRiskFindings(relPath, rawCode, { thresholds });
+    for (const item of codeFindings) {
+      findings.push(item);
     }
   }
+
+  findings.sort((a, b) => {
+    const rankDiff = (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9);
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    return a.file.localeCompare(b.file) || a.line - b.line;
+  });
 
   const high = findings.filter((f) => f.severity === 'high').length;
   const medium = findings.filter((f) => f.severity === 'medium').length;
@@ -286,6 +231,7 @@ export function auditProject(targetDir, options = {}) {
   return {
     targetDir: rootDir,
     scannedFiles,
+    truncatedByTimeBudget,
     summary: {
       high,
       medium,
@@ -295,7 +241,7 @@ export function auditProject(targetDir, options = {}) {
     },
     findings,
     cloudChecklist: [
-      '執行 node skills/agy-agent-platform/scripts/check-env.mjs 檢查同帳單帳戶是否有未受 90% 熔斷保護之裸奔專案（unprotectedBillingProjects）',
+      '執行 node skills/setup-guard/scripts/check-env.mjs 檢查同帳單帳戶是否有未受 90% 熔斷保護之裸奔專案（unprotectedBillingProjects）',
       '至 GCP Console「IAM 與管理 > 配額與系統限制」調降 Vertex AI API 每分鐘配額上限（防短時間瞬時暴衝）',
       '解除暫時不使用或已結束實驗之 GCP 專案帳單關聯（gcloud billing projects unlink <PROJECT_ID>）',
       '切勿依賴預付卡／虛擬卡或故意扣款失敗止損（GCP 不支援預付／虛擬卡，扣款失敗後已產生之費用仍屬未清償欠款）'
@@ -303,8 +249,119 @@ export function auditProject(targetDir, options = {}) {
   };
 }
 
+/**
+ * 將靜態掃描結果格式化為精簡的 SessionStart 系統提醒；0 風險回傳空字串。
+ */
+export function formatSessionStartNotice(report, options = {}) {
+  if (!report || !Array.isArray(report.findings) || report.findings.length === 0) {
+    return '';
+  }
+
+  const maxItems =
+    typeof options.maxItems === 'number' && options.maxItems > 0
+      ? options.maxItems
+      : COST_GUARD_THRESHOLDS.sessionAuditMaxFindingsInNotice;
+  const shown = report.findings.slice(0, maxItems);
+  const remaining = report.findings.length - shown.length;
+
+  const lines = [
+    `[Cost Guard 費用防呆｜開工自動成本掃描] 於當前工作區偵測到 ${report.summary.total} 項潛在雲端爆帳風險（high: ${report.summary.high}, medium: ${report.summary.medium}）：`
+  ];
+
+  for (const item of shown) {
+    const tag = String(item.severity || 'info').toUpperCase();
+    lines.push(`- [${tag}] ${item.file}:${item.line} — ${item.message}`);
+  }
+
+  if (remaining > 0) {
+    lines.push(`- （另有 ${remaining} 項未展開，需要完整清單時可執行 node scripts/cost-audit.mjs）`);
+  }
+
+  lines.push('請於修改相關檔案、執行雲端評估或部署前主動提醒使用者上述風險並協助修補。');
+  return lines.join('\n');
+}
+
+/**
+ * 評估 SessionStart 掛鉤輸入並回傳嚴格符合 protojson 的結果物件：
+ * - 0 風險或目錄無效時回傳 {}（完全靜默、零干擾）
+ * - 偵測到風險時透過 injectSteps 注入精簡 systemMessage
+ */
+export function evaluateSessionStart(payload, options = {}) {
+  if (!payload || typeof payload !== 'object') {
+    return {};
+  }
+
+  const thresholds = { ...COST_GUARD_THRESHOLDS, ...(options.thresholds || {}) };
+  const fsImpl = options.fsImpl || fs;
+  const targetDir =
+    payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : '') || '';
+
+  if (!targetDir || typeof targetDir !== 'string') {
+    return {};
+  }
+
+  const resolvedDir = path.resolve(targetDir);
+  try {
+    if (!fsImpl.existsSync(resolvedDir)) {
+      return {};
+    }
+  } catch {
+    return {};
+  }
+
+  const report = auditProject(resolvedDir, {
+    thresholds,
+    maxFiles: options.maxFiles ?? thresholds.sessionAuditMaxFiles,
+    maxDurationMs: options.maxDurationMs ?? thresholds.sessionAuditMaxDurationMs,
+    nowFn: options.nowFn,
+    fsImpl
+  });
+
+  const notice = formatSessionStartNotice(report, {
+    maxItems: options.maxItems ?? thresholds.sessionAuditMaxFindingsInNotice
+  });
+  if (!notice) {
+    return {};
+  }
+
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: notice
+        }
+      }
+    ]
+  };
+}
+
+function readStdinSync() {
+  try {
+    return fs.readFileSync(0, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--hook')) {
+    const raw = readStdinSync();
+    if (!raw || !raw.trim()) {
+      process.stdout.write('{}');
+      return;
+    }
+    try {
+      const payload = JSON.parse(raw);
+      const result = evaluateSessionStart(payload);
+      process.stdout.write(JSON.stringify(result));
+    } catch {
+      // 依官方 Hook 規範，解析失敗時 fail-open 輸出空物件避免阻斷啟動
+      process.stdout.write('{}');
+    }
+    return;
+  }
+
   const pathArg = args.find((a) => !a.startsWith('-'));
   const targetDir = pathArg ? path.resolve(pathArg) : process.cwd();
   const report = auditProject(targetDir);
