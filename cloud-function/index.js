@@ -88,14 +88,155 @@ export function parsePubSubPayload(event) {
 }
 
 /**
- * 建立接收 Cloud Billing 預算警示的處理函式（支援單一與多專案共用保護）
+ * 從 Cloud Monitoring Schema 1.2 incident 物件安全擷取對應專案 ID
+ */
+export function extractIncidentProjectId(incident) {
+  if (!incident || typeof incident !== 'object') return '';
+  const candidates = [
+    incident.scoping_project_id,
+    incident.resource?.labels?.project_id,
+    incident.resource?.labels?.project
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * 依據 Pub/Sub 訊息類型（Cloud Monitoring Schema 1.2 或 Cloud Billing Budget）決定是否執行斷電與目標清單
+ * 安全原則：任何情況下只會解除部署時 TARGET_PROJECT_IDS 白名單內的專案，絕不信任訊息注入未授權專案
+ */
+export function evaluateKillSwitchTrigger(
+  payload,
+  {
+    targetProjectIds = [],
+    controlProjectId = '',
+    threshold = 0.9,
+    monitoringUnlinkScope = 'incident_project'
+  } = {}
+) {
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const allowedSet = new Set(targetProjectIds);
+
+  // 1. Cloud Monitoring Alerting Policy Webhook / Pub/Sub Payload (Schema v1.2)
+  if (data.incident && typeof data.incident === 'object') {
+    const incident = data.incident;
+    const state = String(incident.state || '').trim().toLowerCase();
+    const policyName = incident.policy_name || 'unknown-policy';
+    const conditionName = incident.condition_name || 'unknown-condition';
+
+    // 僅在事件開啟 (open) 時斷電；closed（復原通知）或其他狀態絕不觸發二度斷電
+    if (state !== 'open') {
+      return {
+        shouldUnlink: false,
+        source: 'monitoring',
+        reason: `incident_state_${state || 'empty'}`,
+        targets: [],
+        detail: `Monitoring incident "${policyName}" (${conditionName}) state="${state || 'empty'}" is not open.`
+      };
+    }
+
+    const incidentProjectId = extractIncidentProjectId(incident);
+    const scope = String(monitoringUnlinkScope || 'incident_project').trim().toLowerCase();
+
+    if (incidentProjectId) {
+      if (!allowedSet.has(incidentProjectId)) {
+        return {
+          shouldUnlink: false,
+          source: 'monitoring',
+          reason: 'unauthorized_incident_project',
+          targets: [],
+          detail: `Monitoring incident project "${incidentProjectId}" is not in allowed TARGET_PROJECT_IDS [${targetProjectIds.join(', ')}].`
+        };
+      }
+      const targets =
+        scope === 'all'
+          ? orderTargetProjectsForUnlink(targetProjectIds, controlProjectId)
+          : [incidentProjectId];
+      return {
+        shouldUnlink: true,
+        source: 'monitoring',
+        reason: 'monitoring_incident_open',
+        targets,
+        detail: `Monitoring pulse alert "${policyName}" (${conditionName}) opened for project "${incidentProjectId}".`
+      };
+    }
+
+    // 若 incident 未帶專案欄位：單專案直接保護該唯一目標；多專案除非顯式設為 all，否則拒絕避免誤殺
+    if (targetProjectIds.length === 1 || scope === 'all') {
+      return {
+        shouldUnlink: true,
+        source: 'monitoring',
+        reason: 'monitoring_incident_open_no_project_field',
+        targets: orderTargetProjectsForUnlink(targetProjectIds, controlProjectId),
+        detail: `Monitoring pulse alert "${policyName}" (${conditionName}) opened.`
+      };
+    }
+
+    return {
+      shouldUnlink: false,
+      source: 'monitoring',
+      reason: 'missing_incident_project_multi_target',
+      targets: [],
+      detail: `Monitoring incident "${policyName}" lacks scoping_project_id while protecting multiple projects.`
+    };
+  }
+
+  // 2. Cloud Billing Budget Pub/Sub 警示（支援多專案共用抵免額池）
+  const costAmount = toFiniteNumber(data.costAmount, 0);
+  const budgetAmount = toFiniteNumber(data.budgetAmount, 0);
+  const alertThresholdExceeded = toFiniteNumber(data.alertThresholdExceeded, 0);
+  const forceKill = Boolean(data.forceKill);
+
+  // Cloud Billing Pub/Sub 每天會發送多次例行進度通知，必須確認用量已達門檻才執行解綁
+  if (
+    !forceKill &&
+    budgetAmount > 0 &&
+    costAmount < budgetAmount * threshold &&
+    alertThresholdExceeded < threshold
+  ) {
+    return {
+      shouldUnlink: false,
+      source: 'billing_budget',
+      reason: 'below_threshold',
+      targets: [],
+      detail: `Current spend (${costAmount} ${data.currencyCode || ''}) is below ${threshold * 100}% of budget (${budgetAmount} ${data.currencyCode || ''}).`
+    };
+  }
+
+  if (!forceKill && budgetAmount <= 0 && alertThresholdExceeded < threshold) {
+    return {
+      shouldUnlink: false,
+      source: 'billing_budget',
+      reason: 'no_valid_threshold',
+      targets: [],
+      detail: 'No valid threshold or budget amount exceeded in payload.'
+    };
+  }
+
+  return {
+    shouldUnlink: true,
+    source: 'billing_budget',
+    reason: forceKill ? 'force_kill' : 'budget_threshold_reached',
+    targets: orderTargetProjectsForUnlink(targetProjectIds, controlProjectId),
+    detail: forceKill
+      ? 'Force kill signal received.'
+      : `Budget threshold (${threshold * 100}%) reached (${costAmount}/${budgetAmount} ${data.currencyCode || ''}).`
+  };
+}
+
+/**
+ * 建立接收 Cloud Billing 預算警示與 Cloud Monitoring 脈搏警報的處理函式（支援單一與多專案保護）
  */
 export function createStopBillingHandler({ billingClient = null, env = process.env } = {}) {
   return async (event, context) => {
-    console.log('Received billing alert notification via Pub/Sub');
+    console.log('Received billing/monitoring alert notification via Pub/Sub');
 
-    const budgetData = parsePubSubPayload(event);
-    console.log('Budget Alert Data:', JSON.stringify(budgetData));
+    const payload = parsePubSubPayload(event);
+    console.log('Alert Payload:', JSON.stringify(payload));
 
     // 解綁對象只採用部署時設定之環境變數，不接受訊息內容覆寫或擴增，
     // 避免任何能發布至主題者指定其他專案拔除帳單
@@ -107,11 +248,11 @@ export function createStopBillingHandler({ billingClient = null, env = process.e
 
     const allowedSet = new Set(targetProjectIds);
     const payloadTargets = [];
-    if (typeof budgetData.targetProjectId === 'string' && budgetData.targetProjectId.trim()) {
-      payloadTargets.push(budgetData.targetProjectId.trim());
+    if (typeof payload.targetProjectId === 'string' && payload.targetProjectId.trim()) {
+      payloadTargets.push(payload.targetProjectId.trim());
     }
-    if (Array.isArray(budgetData.targetProjectIds)) {
-      for (const item of budgetData.targetProjectIds) {
+    if (Array.isArray(payload.targetProjectIds)) {
+      for (const item of payload.targetProjectIds) {
         if (typeof item === 'string' && item.trim()) {
           payloadTargets.push(item.trim());
         }
@@ -128,10 +269,11 @@ export function createStopBillingHandler({ billingClient = null, env = process.e
       env.CONTROL_PROJECT_ID || env.GOOGLE_CLOUD_PROJECT || env.GCLOUD_PROJECT || '';
     const rawThreshold = Number(env.KILL_SWITCH_THRESHOLD);
     const threshold = Number.isFinite(rawThreshold) && rawThreshold > 0 && rawThreshold <= 1 ? rawThreshold : 0.9;
+    const monitoringUnlinkScope = env.MONITORING_UNLINK_SCOPE || 'incident_project';
     const client = billingClient || (await getDefaultBillingClient());
 
     // 支援安全演練模式 (Dry-Run)：驗證全部受保護專案之 Cloud Billing API 讀取權限，但不實際拔除帳單
-    if (budgetData.dryRun) {
+    if (payload.dryRun) {
       const dryRunFailed = [];
       for (const pid of targetProjectIds) {
         try {
@@ -152,34 +294,22 @@ export function createStopBillingHandler({ billingClient = null, env = process.e
       return;
     }
 
-    const costAmount = toFiniteNumber(budgetData.costAmount, 0);
-    const budgetAmount = toFiniteNumber(budgetData.budgetAmount, 0);
-    const alertThresholdExceeded = toFiniteNumber(budgetData.alertThresholdExceeded, 0);
-    const forceKill = Boolean(budgetData.forceKill);
+    const decision = evaluateKillSwitchTrigger(payload, {
+      targetProjectIds,
+      controlProjectId,
+      threshold,
+      monitoringUnlinkScope
+    });
 
-    // Cloud Billing Pub/Sub 每天會發送多次例行進度通知，必須確認用量已達 90% 門檻才執行解綁
-    if (
-      !forceKill &&
-      budgetAmount > 0 &&
-      costAmount < budgetAmount * threshold &&
-      alertThresholdExceeded < threshold
-    ) {
-      console.log(
-        `[SAFE] Current spend (${costAmount} ${budgetData.currencyCode || ''}) is below ${
-          threshold * 100
-        }% of budget (${budgetAmount} ${budgetData.currencyCode || ''}). No action needed.`
-      );
+    if (!decision.shouldUnlink) {
+      const logPrefix = decision.reason === 'unauthorized_incident_project' ? '[WARN]' : '[SAFE]';
+      console.log(`${logPrefix} [${decision.source}] ${decision.detail} No action needed.`);
       return;
     }
 
-    if (!forceKill && budgetAmount <= 0 && alertThresholdExceeded < threshold) {
-      console.log('[SAFE] No valid threshold or budget amount exceeded in payload. Skipping unlink.');
-      return;
-    }
-
-    const orderedTargets = orderTargetProjectsForUnlink(targetProjectIds, controlProjectId);
+    const orderedTargets = decision.targets;
     console.log(
-      `Threshold reached! Checking current billing info for ${orderedTargets.length} project(s): ${orderedTargets.join(', ')}...`
+      `[TRIGGER:${decision.source}] ${decision.detail} Checking current billing info for ${orderedTargets.length} project(s): ${orderedTargets.join(', ')}...`
     );
 
     const unlinked = [];
@@ -213,7 +343,7 @@ export function createStopBillingHandler({ billingClient = null, env = process.e
     }
 
     console.log(
-      `[KILL SWITCH SUMMARY] unlinked=[${unlinked.join(', ')}], alreadyDisabled=[${alreadyDisabled.join(', ')}], failed=[${failed.join(', ')}]`
+      `[KILL SWITCH SUMMARY] source=${decision.source}, unlinked=[${unlinked.join(', ')}], alreadyDisabled=[${alreadyDisabled.join(', ')}], failed=[${failed.join(', ')}]`
     );
 
     if (failed.length > 0) {
@@ -223,7 +353,7 @@ export function createStopBillingHandler({ billingClient = null, env = process.e
 }
 
 /**
- * 接收 Cloud Billing 預算警示的 Cloud Pub/Sub 觸發事件
- * 當支出達 90% 時自動將所有受保護專案解除帳單關聯 (Unlink)，達成硬性斷電熔斷
+ * 接收 Cloud Billing 預算警示與 Cloud Monitoring 脈搏警報的 Cloud Pub/Sub 觸發事件
+ * 達 90% 預算門檻或收到 Monitoring open 警報時自動解除受保護專案帳單關聯 (Unlink)
  */
 export const stopBilling = createStopBillingHandler();

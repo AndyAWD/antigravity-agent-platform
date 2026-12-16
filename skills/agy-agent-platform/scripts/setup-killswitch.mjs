@@ -136,18 +136,24 @@ export function buildFunctionEnvVars({
   targetProjectIds,
   controlProjectId,
   sourceHash,
-  threshold = '0.9'
+  threshold = '0.9',
+  monitoringUnlinkScope = ''
 }) {
   const normalizedIds = parseProjectIdList(targetProjectIds);
   const primary = normalizedIds[0] || '';
   const control = String(controlProjectId || primary).trim();
-  return [
+  const vars = [
     `TARGET_PROJECT_IDS=${normalizedIds.join('+')}`,
     `TARGET_PROJECT_ID=${primary}`,
     `CONTROL_PROJECT_ID=${control}`,
     `KILL_SWITCH_THRESHOLD=${threshold}`,
     `SOURCE_HASH=${sourceHash}`
-  ].join(',');
+  ];
+  const normalizedScope = String(monitoringUnlinkScope || '').trim().toLowerCase();
+  if (normalizedScope === 'all' || normalizedScope === 'incident_project') {
+    vars.push(`MONITORING_UNLINK_SCOPE=${normalizedScope}`);
+  }
+  return vars.join(',');
 }
 
 /**
@@ -217,7 +223,7 @@ export function resolveBudgetMatch({ budgets = [], fullTopic, targetFilters = []
 }
 
 /**
- * 解析命令列參數 (--resume-billing --target-projects=proj-a,proj-b --target-project=proj-a --control-project=... --amount=1300 --start-date=YYYY-MM-DD --period=custom|month|year --currency=TWD --billing-account=... --region=us-central1 --sync-targets --skip-function-deploy --redeploy-function --dry-run-test)
+ * 解析命令列參數 (--resume-billing --deploy-function-only --target-projects=proj-a,proj-b --target-project=proj-a --control-project=... --amount=1300 --start-date=YYYY-MM-DD --period=custom|month|year --currency=TWD --billing-account=... --region=us-central1 --monitoring-scope=incident_project|all --sync-targets --skip-function-deploy --redeploy-function --dry-run-test)
  */
 export function parseCliArgs(argv) {
   const parsed = {};
@@ -234,9 +240,11 @@ export function parseCliArgs(argv) {
     } else if (arg.startsWith('--period=')) parsed.calendarPeriod = arg.split('=')[1];
     else if (arg.startsWith('--start-date=')) parsed.startDate = arg.split('=')[1];
     else if (arg.startsWith('--region=')) parsed.region = arg.split('=')[1];
+    else if (arg.startsWith('--monitoring-scope=')) parsed.monitoringUnlinkScope = arg.split('=')[1];
     else if (arg === '--sync-targets') parsed.syncTargets = true;
     else if (arg === '--skip-function-deploy') parsed.skipFunctionDeploy = true;
     else if (arg === '--redeploy-function') parsed.redeployFunction = true;
+    else if (arg === '--deploy-function-only') parsed.deployFunctionOnly = true;
     else if (arg === '--dry-run-test') parsed.dryRunTest = true;
     else if (arg === '--resume-billing') parsed.resumeBilling = true;
   }
@@ -294,6 +302,8 @@ export function setupKillSwitch({
   syncTargets = false,
   skipFunctionDeploy = false,
   redeployFunction = false,
+  deployFunctionOnly = false,
+  monitoringUnlinkScope = '',
   dryRunTest = false,
   resumeBilling = false,
   deps = {}
@@ -430,10 +440,11 @@ export function setupKillSwitch({
     controlProjectId = primaryTargetProjectId;
   }
 
-  if (!budgetAmount || String(budgetAmount).trim() === '') {
+  if (!deployFunctionOnly && (!budgetAmount || String(budgetAmount).trim() === '')) {
     console.error('❌ 錯誤：未指定抵免額預算金額 (budgetAmount)！');
     console.error('💡 Google Cloud API 未開放自動查詢促銷抵免額餘額，請先使用 ask_question 詢問使用者抵免額總額，再以 --amount=<金額> 執行：');
     console.error('   node skills/agy-agent-platform/scripts/setup-killswitch.mjs --amount=10 --period=month');
+    console.error('   （若僅需部署 Cloud Monitoring 脈搏斷電所需的熔斷函式而不建立 90% 預算，請加上 --deploy-function-only）');
     return false;
   }
 
@@ -514,109 +525,125 @@ export function setupKillSwitch({
     }
   } catch (e) {}
 
-  // 4. 自動查詢帳單帳戶綁定之預設幣別 (currencyCode，如 TWD 或 USD)
-  let detectedCurrency = currency ? currency.toUpperCase() : '';
-  try {
-    const accInfo = JSON.parse(
-      execSyncImpl(`${gcloud} billing accounts describe ${billingAccountId} --format=json`, {
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'ignore'],
-        windowsHide: true
-      })
-    );
-    if (accInfo.currencyCode) {
-      detectedCurrency = accInfo.currencyCode.toUpperCase();
-    }
-  } catch (e) {}
+  // 4~6. 若非 --deploy-function-only，解析金額、幣別並預檢既有 90% 預算（避免衝突時先覆寫線上函式）
+  let numericAmount = '';
+  let finalCurrency = '';
+  let normalizedAmount = '';
+  let threshold90 = '';
+  let periodFlag = '';
+  let periodLabel = '';
+  let targetFilters = [];
+  let budgetMatch = null;
+  const fullTopic = `projects/${controlProjectId}/topics/${topicName}`;
 
-  // 5. 解析並正規化金額與幣別 (GCP 要求預算幣別必須與帳單帳戶幣別一致)
-  const rawStr = String(budgetAmount).trim().replace(/,/g, '').replace(/^\$/, '');
-  const match = rawStr.match(/^(\d+(?:\.\d+)?)\s*([A-Za-z]{3})?$/);
-  if (!match) {
-    console.error(`❌ 金額格式無效: "${budgetAmount}"。請輸入純數字 (如 10 或 1500) 或含幣別格式 (如 10USD)。`);
-    return false;
-  }
-
-  const numericAmount = match[1];
-  const inputCurrency = match[2] ? match[2].toUpperCase() : '';
-  const finalCurrency = detectedCurrency || inputCurrency || 'USD';
-
-  if (inputCurrency && detectedCurrency && inputCurrency !== detectedCurrency) {
-    console.warn(`⚠️ 注意：輸入幣別 (${inputCurrency}) 與帳單帳戶綁定幣別 (${detectedCurrency}) 不同，已自動對齊為帳單帳戶幣別 ${detectedCurrency}。`);
-  }
-
-  const normalizedAmount = `${numericAmount}${finalCurrency}`;
-  const threshold90 = (Number(numericAmount) * 0.9).toFixed(2).replace(/\.00$/, '');
-  const useCustomStartDate = Boolean(startDate) || !['month', 'quarter', 'year'].includes(calendarPeriod);
-  const resolvedStartDate = startDate || getTodayDateString();
-  const validPeriod = ['month', 'quarter', 'year'].includes(calendarPeriod) ? calendarPeriod : 'custom';
-  const periodFlag = useCustomStartDate ? `--start-date=${resolvedStartDate}` : `--calendar-period=${validPeriod}`;
-  const periodLabel = useCustomStartDate ? `from ${resolvedStartDate}` : validPeriod;
-
-  console.log(
-    `[Kill Switch Setup] 控制專案: ${controlProjectId} | 保護目標 (${resolvedTargetProjectIds.length}): ${resolvedTargetProjectIds.join(', ')} | 帳單帳戶: ${billingAccountId} | 設定抵免額: ${numericAmount} ${finalCurrency} (計算區間: ${periodLabel}, 90% 熔斷門檻: ${threshold90} ${finalCurrency})`
-  );
-
-  // 6. 先取得全部目標專案編號，並在部署函式前預檢既有預算（避免預算衝突時先覆寫線上函式）
-  const targetProjectNumbers = [];
-  for (const pid of resolvedTargetProjectIds) {
+  if (!deployFunctionOnly) {
+    // 4. 自動查詢帳單帳戶綁定之預設幣別 (currencyCode，如 TWD 或 USD)
+    let detectedCurrency = currency ? currency.toUpperCase() : '';
     try {
-      const pNum = execSyncImpl(`${gcloud} projects describe ${pid} --format="value(projectNumber)"`, {
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'ignore'],
-        windowsHide: true
-      }).trim();
-      if (!pNum) {
-        console.error(`❌ 無法取得目標專案 (${pid}) 的專案編號，已中止設定。`);
-        return false;
+      const accInfo = JSON.parse(
+        execSyncImpl(`${gcloud} billing accounts describe ${billingAccountId} --format=json`, {
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true
+        })
+      );
+      if (accInfo.currencyCode) {
+        detectedCurrency = accInfo.currencyCode.toUpperCase();
       }
-      targetProjectNumbers.push(pNum);
-    } catch (e) {
-      console.error(`❌ 查詢目標專案 (${pid}) 專案編號失敗，已中止設定。`);
+    } catch (e) {}
+
+    // 5. 解析並正規化金額與幣別 (GCP 要求預算幣別必須與帳單帳戶幣別一致)
+    const rawStr = String(budgetAmount).trim().replace(/,/g, '').replace(/^\$/, '');
+    const match = rawStr.match(/^(\d+(?:\.\d+)?)\s*([A-Za-z]{3})?$/);
+    if (!match) {
+      console.error(`❌ 金額格式無效: "${budgetAmount}"。請輸入純數字 (如 10 或 1500) 或含幣別格式 (如 10USD)。`);
       return false;
     }
-  }
 
-  const fullTopic = `projects/${controlProjectId}/topics/${topicName}`;
-  const targetFilters = targetProjectNumbers.map((n) => `projects/${n}`);
+    numericAmount = match[1];
+    const inputCurrency = match[2] ? match[2].toUpperCase() : '';
+    finalCurrency = detectedCurrency || inputCurrency || 'USD';
 
-  let budgets;
-  try {
-    const listOut = execSyncImpl(
-      `${gcloud} billing budgets list --billing-account=${billingAccountId} --billing-project=${controlProjectId} --format=json --quiet`,
-      { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+    if (inputCurrency && detectedCurrency && inputCurrency !== detectedCurrency) {
+      console.warn(`⚠️ 注意：輸入幣別 (${inputCurrency}) 與帳單帳戶綁定幣別 (${detectedCurrency}) 不同，已自動對齊為帳單帳戶幣別 ${detectedCurrency}。`);
+    }
+
+    normalizedAmount = `${numericAmount}${finalCurrency}`;
+    threshold90 = (Number(numericAmount) * 0.9).toFixed(2).replace(/\.00$/, '');
+    const useCustomStartDate = Boolean(startDate) || !['month', 'quarter', 'year'].includes(calendarPeriod);
+    const resolvedStartDate = startDate || getTodayDateString();
+    const validPeriod = ['month', 'quarter', 'year'].includes(calendarPeriod) ? calendarPeriod : 'custom';
+    periodFlag = useCustomStartDate ? `--start-date=${resolvedStartDate}` : `--calendar-period=${validPeriod}`;
+    periodLabel = useCustomStartDate ? `from ${resolvedStartDate}` : validPeriod;
+
+    console.log(
+      `[Kill Switch Setup] 控制專案: ${controlProjectId} | 保護目標 (${resolvedTargetProjectIds.length}): ${resolvedTargetProjectIds.join(', ')} | 帳單帳戶: ${billingAccountId} | 設定抵免額: ${numericAmount} ${finalCurrency} (計算區間: ${periodLabel}, 90% 熔斷門檻: ${threshold90} ${finalCurrency})`
     );
-    budgets = JSON.parse(listOut || '[]');
-  } catch (e) {
-    console.error('❌ 無法讀取帳單帳戶的既有預算，為避免重複建立或覆蓋熔斷預算，已中止設定。');
-    const stderr = (e.stderr || '').toString().trim();
-    if (stderr) console.error(stderr.split('\n').slice(-5).join('\n'));
-    return false;
-  }
 
-  const budgetMatch = resolveBudgetMatch({
-    budgets,
-    fullTopic,
-    targetFilters,
-    syncTargets
-  });
-
-  if (budgetMatch.action === 'conflict') {
-    console.error(`❌ 主題 ${fullTopic} 已串接其他專案範圍的熔斷預算，為避免意外覆蓋其他專案防護，已中止設定：`);
-    for (const b of budgetMatch.conflicting) {
-      const projects = b?.budgetFilter?.projects || [];
-      console.error(`   - ${b.displayName || b.name} (專案過濾: ${projects.join(', ') || '全部專案'})`);
+    // 6. 先取得全部目標專案編號，並在部署函式前預檢既有預算（避免預算衝突時先覆寫線上函式）
+    const targetProjectNumbers = [];
+    for (const pid of resolvedTargetProjectIds) {
+      try {
+        const pNum = execSyncImpl(`${gcloud} projects describe ${pid} --format="value(projectNumber)"`, {
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true
+        }).trim();
+        if (!pNum) {
+          console.error(`❌ 無法取得目標專案 (${pid}) 的專案編號，已中止設定。`);
+          return false;
+        }
+        targetProjectNumbers.push(pNum);
+      } catch (e) {
+        console.error(`❌ 查詢目標專案 (${pid}) 專案編號失敗，已中止設定。`);
+        return false;
+      }
     }
-    if (budgetMatch.reason === 'disjoint_targets') {
-      console.error('💡 若要改由同一控制專案接管此次勾選的專案清單，請加上 --sync-targets 重新執行；或改用其他 --control-project。');
-    } else {
-      console.error('💡 請改用其他控制專案 (--control-project) 部署，或先清理重複的熔斷預算後重新執行。');
-    }
-    return false;
-  }
 
-  for (const w of budgetMatch.warnings || []) {
-    console.warn(`⚠️ ${w}`);
+    targetFilters = targetProjectNumbers.map((n) => `projects/${n}`);
+
+    let budgets;
+    try {
+      const listOut = execSyncImpl(
+        `${gcloud} billing budgets list --billing-account=${billingAccountId} --billing-project=${controlProjectId} --format=json --quiet`,
+        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+      );
+      budgets = JSON.parse(listOut || '[]');
+    } catch (e) {
+      console.error('❌ 無法讀取帳單帳戶的既有預算，為避免重複建立或覆蓋熔斷預算，已中止設定。');
+      const stderr = (e.stderr || '').toString().trim();
+      if (stderr) console.error(stderr.split('\n').slice(-5).join('\n'));
+      return false;
+    }
+
+    budgetMatch = resolveBudgetMatch({
+      budgets,
+      fullTopic,
+      targetFilters,
+      syncTargets
+    });
+
+    if (budgetMatch.action === 'conflict') {
+      console.error(`❌ 主題 ${fullTopic} 已串接其他專案範圍的熔斷預算，為避免意外覆蓋其他專案防護，已中止設定：`);
+      for (const b of budgetMatch.conflicting) {
+        const projects = b?.budgetFilter?.projects || [];
+        console.error(`   - ${b.displayName || b.name} (專案過濾: ${projects.join(', ') || '全部專案'})`);
+      }
+      if (budgetMatch.reason === 'disjoint_targets') {
+        console.error('💡 若要改由同一控制專案接管此次勾選的專案清單，請加上 --sync-targets 重新執行；或改用其他 --control-project。');
+      } else {
+        console.error('💡 請改用其他控制專案 (--control-project) 部署，或先清理重複的熔斷預算後重新執行。');
+      }
+      return false;
+    }
+
+    for (const w of budgetMatch.warnings || []) {
+      console.warn(`⚠️ ${w}`);
+    }
+  } else {
+    console.log(
+      `[Kill Switch Function Only] 控制專案: ${controlProjectId} | 保護目標 (${resolvedTargetProjectIds.length}): ${resolvedTargetProjectIds.join(', ')} | 帳單帳戶: ${billingAccountId}（僅部署 Pub/Sub、熔斷函式與 IAM，不建立 90% 預算）`
+    );
   }
 
   // 7. 確認 / 建立 Pub/Sub Topic 並授予 Cloud Billing Budget 服務帳戶發布權限
@@ -677,7 +704,8 @@ export function setupKillSwitch({
       const envVarsValue = buildFunctionEnvVars({
         targetProjectIds: resolvedTargetProjectIds,
         controlProjectId,
-        sourceHash: localHash
+        sourceHash: localHash,
+        monitoringUnlinkScope
       });
       execSyncImpl(
         [
@@ -754,6 +782,13 @@ export function setupKillSwitch({
     console.error('❌ 服務帳戶權限設定未完成，熔斷函式將無法拔除帳單 (PERMISSION_DENIED)，已中止建立預算。');
     console.error('💡 請確認執行者具備目標專案 Owner (或 Project IAM Admin) 及帳單帳戶 Billing Account Administrator 權限後重新執行。');
     return false;
+  }
+
+  if (deployFunctionOnly) {
+    console.log(
+      `✅ 熔斷函式 (${functionName})、Pub/Sub 主題 (${fullTopic}) 與 IAM 解綁權限已就緒（保護專案: ${resolvedTargetProjectIds.join(', ')}），可接續串接 Cloud Monitoring 脈搏警報！`
+    );
+    return true;
   }
 
   // 10. 建立或更新共用 90% 熔斷預算

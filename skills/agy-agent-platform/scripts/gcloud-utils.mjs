@@ -386,3 +386,43 @@ export function detectGcloud({
     return result;
   }
 }
+
+/**
+ * 透過 gcloud auth print-access-token 取得短期 OAuth 存取權杖（切勿將回傳值輸出至日誌）
+ */
+export function getGcloudAccessToken(gcloudCmd = 'gcloud', execSyncImpl = execSync) {
+  try {
+    const token = execSyncImpl(`${gcloudCmd} auth print-access-token`, {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
+    }).trim();
+    if (!token) {
+      return { ok: false, token: '', error: 'gcloud auth print-access-token 回傳空值，請先執行 gcloud auth login。' };
+    }
+    return { ok: true, token, error: '' };
+  } catch (err) {
+    const rawErr = extractExecErrorOutput(err);
+    const summary = summarizeGcloudError(rawErr);
+    return { ok: false, token: '', error: summary || '無法取得 gcloud OAuth 存取權杖。' };
+  }
+}
+
+/**
+ * 解析 Google Cloud REST API 錯誤回應為精簡可讀訊息
+ */
+export function formatGoogleApiError(status, rawBody = '') {
+  let message = '';
+  let rpcStatus = '';
+  try {
+    const parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+    message = parsed?.error?.message || '';
+    rpcStatus = parsed?.error?.status || '';
+  } catch {
+    message = String(rawBody || '').trim().slice(0, 240);
+  }
+  const parts = [`HTTP ${status}`];
+  if (rpcStatus) parts.push(rpcStatus);
+  if (message) parts.push(message);
+  return parts.join(' - ');
+}
