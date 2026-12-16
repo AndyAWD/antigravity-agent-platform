@@ -17,7 +17,7 @@ import {
   parseMonitoringCliArgs,
   setMonitoringGuardsEnabled,
   setupMonitoringGuard
-} from '../skills/agy-agent-platform/scripts/monitoring-guard.mjs';
+} from '../skills/setup-guard/scripts/monitoring-guard.mjs';
 
 function createMockFetchResponse({ ok = true, status = 200, body = {} } = {}) {
   const raw = typeof body === 'string' ? body : JSON.stringify(body);

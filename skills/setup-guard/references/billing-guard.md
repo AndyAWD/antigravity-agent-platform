@@ -11,8 +11,8 @@
 
 | 防線層級 | 元件 | 反應時間 | 覆蓋範圍 | 觸發後動作 | 主要限制與注意事項 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **本機 1：上雲前健檢** | `skills/cost-audit/` ＋ `audit-project.mjs` | 寫碼／發版前 | 專案內 6 大類成本地雷 | 輸出分級清單與修復指引 | 需於上雲或改評估前執行 |
-| **本機 2：事前安檢門** | `hooks.json` ＋ `scripts/cost-guard-hook.mjs` | **0 秒（送出前）** | 常駐部署、無上限 `bq`、超肥追蹤檔、高單價 AI API、`>=3` 次 429 斷路 | `deny` 或 `force_ask` | 僅攔截經由 Antigravity 執行之工具呼叫 |
+| **本機 1：開工自動靜默掃描** | `hooks.json` (`SessionStart`) ＋ `scripts/cost-audit.mjs` | **對話啟動時自動執行** | 既有專案內 6 大類成本地雷（超肥追蹤檔、託管評估、無上限工具傾倒、常駐部署、高單價 API、未 mock 測試） | 0 風險完全靜默；有風險時注入精簡清單提醒 | 純靜態啟發式比對，含時間預算上限防止大型儲存庫卡頓 |
+| **本機 2：事前安檢門** | `hooks.json` (`PreToolUse`) ＋ `scripts/cost-guard-hook.mjs` | **0 秒（送出／寫檔前）** | 常駐部署、無上限 `bq`、超肥追蹤檔、高單價 AI API、`>=3` 次 429 斷路、危險設定與程式碼寫入 | `deny` 或 `force_ask` | 僅攔截經由 Antigravity 執行之工具呼叫 |
 | **雲端 0：配額硬煞車** | `check-env.mjs`（`quotaConsoleUrls`）＋ GCP Quota | **0 毫秒（超限拒收）** | `Vertex AI API` 每分鐘請求／詞元數 | 回傳 `429` 不計費 | 需至 GCP Console 依需求手動下調每分鐘上限 |
 | **雲端 A（快警報 2）：官方原生消費上限** | `spend-cap.mjs`（Cloud Billing Budgets REST API v1） | **數分鐘內**（快速毛額估算，非零毫秒） | 單專案 × 單服務（Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions） | 自動暫停該服務新請求，**不刪資料、不影響其他服務**，每月自動重置 | 僅支援 4 服務、僅月週期、僅 Google 直營標準帳單帳戶（不含經銷商帳戶）；觸發後 `ENFORCED` 狀態鎖定不可直接改金額 |
 | **雲端 B（快警報 1）：1–3 分鐘脈搏斷電** | `monitoring-guard.mjs` ＋ `billing-kill-switch-fn` | **1–3 分鐘** | 目標專案之 Vertex AI 詞元暴衝 ＋ HTTP `429` 風暴 | 發布 Monitoring v1.2 `open` 事件至 Pub/Sub，精準拔除**該失控專案**帳單 | 正常重度合法批次可能觸發誤拔（可隨時 `--disable`）；Alerting Policy 官方預告最快 2027/09/01 起微額計費 |
@@ -25,7 +25,7 @@
 
 ## 2. 雲端 A：Google 官方原生消費上限（`Spend Cap`）
 
-透過 `skills/agy-agent-platform/scripts/spend-cap.mjs` 直接呼叫 Cloud Billing Budgets REST API v1（`https://billingbudgets.googleapis.com/v1`），無須部署任何 Cloud Function。
+透過 `skills/setup-guard/scripts/spend-cap.mjs` 直接呼叫 Cloud Billing Budgets REST API v1（`https://billingbudgets.googleapis.com/v1`），無須部署任何 Cloud Function。
 
 ### 2.1 官方支援之 4 項服務與 Cloud Billing Catalog Service ID
 
@@ -48,7 +48,7 @@
 
 ## 3. 雲端 B：`Cloud Monitoring` 1–3 分鐘脈搏斷電
 
-透過 `skills/agy-agent-platform/scripts/monitoring-guard.mjs` 直接呼叫 Cloud Monitoring API v3（無須安裝 `gcloud beta` 元件），將分鐘級異常訊號串接至既有的 `billing-kill-switch` Pub/Sub 主題與 `billing-kill-switch-fn`。
+透過 `skills/setup-guard/scripts/monitoring-guard.mjs` 直接呼叫 Cloud Monitoring API v3（無須安裝 `gcloud beta` 元件），將分鐘級異常訊號串接至既有的 `billing-kill-switch` Pub/Sub 主題與 `billing-kill-switch-fn`。
 
 ```text
 [目標專案 5 分鐘滾動總計 (REDUCE_SUM)]
@@ -102,7 +102,7 @@
 
 ### 安全演練測試（Dry-Run Verification）
 ```bash
-node skills/agy-agent-platform/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
+node skills/setup-guard/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
 ```
 
 ### 緊急手動熔斷（立刻止血）
@@ -113,13 +113,13 @@ gcloud billing projects unlink <TARGET_PROJECT_ID>
 ### 復原與解除防護指令
 * **解除官方原生 `Spend Cap` 當月鎖定**（設為 `AWAITING_NEXT_PERIOD`，下月自動重啟）：
   ```bash
-  node skills/agy-agent-platform/scripts/spend-cap.mjs --lift --target-projects=<PROJECT_1>,<PROJECT_2> --billing-account=<BILLING_ACCOUNT_ID>
+  node skills/setup-guard/scripts/spend-cap.mjs --lift --target-projects=<PROJECT_1>,<PROJECT_2> --billing-account=<BILLING_ACCOUNT_ID>
   ```
 * **暫停／重新啟用／刪除 `Cloud Monitoring` 1–3 分鐘脈搏斷電警報**：
   ```bash
-  node skills/agy-agent-platform/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
-  node skills/agy-agent-platform/scripts/monitoring-guard.mjs --enable --target-projects=<PROJECT_1>,<PROJECT_2>
-  node skills/agy-agent-platform/scripts/monitoring-guard.mjs --delete --target-projects=<PROJECT_1>,<PROJECT_2>
+  node skills/setup-guard/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
+  node skills/setup-guard/scripts/monitoring-guard.mjs --enable --target-projects=<PROJECT_1>,<PROJECT_2>
+  node skills/setup-guard/scripts/monitoring-guard.mjs --delete --target-projects=<PROJECT_1>,<PROJECT_2>
   ```
 * **僅重新連結帳單（保留原 90% 熔斷保護）**：
   ```bash
@@ -127,6 +127,6 @@ gcloud billing projects unlink <TARGET_PROJECT_ID>
   ```
 * **重啟指定專案帳單並取消 90% 熔斷（改為自費執行，支援部分或全部解除）**：
   ```bash
-  node skills/agy-agent-platform/scripts/setup-killswitch.mjs --resume-billing --target-projects=<PROJECT_1>,<PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
+  node skills/setup-guard/scripts/setup-killswitch.mjs --resume-billing --target-projects=<PROJECT_1>,<PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
   ```
   腳本依安全順序執行：撤銷目標專案拔電 IAM → 重新連結帳單 → 精準縮減／刪除預算（保留 `exclude-all-credits` 與原區間）→ 更新或刪除 `billing-kill-switch-fn`。重新連結後 API 呼叫通常在數分鐘內恢復正常。

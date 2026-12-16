@@ -1,6 +1,6 @@
 ---
-name: antigravity-agent-platform:agy-agent-platform
-description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 macOS)，設定 Agent Platform 認證模式，提供三層可自由多選組合之雲端防刷卡保護（Google 官方原生 Spend Cap 消費上限、Cloud Monitoring 1–3 分鐘詞元／429 脈搏斷電、多專案共用 90% 抵免額雲端自動熔斷），並支援解除 Spend Cap 鎖定、暫停脈搏斷電與多選重啟帳單（自費繼續執行）。當使用者輸入 /antigravity-agent-platform:agy-agent-platform 或要求設定 Agent Platform、檢查 gcloud 環境、設定 Spend Cap / 脈搏斷電 / 90% 熔斷防刷卡、解除消費上限或重啟專案帳單時觸發。
+name: setup-guard
+description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 macOS)，設定 Agent Platform 認證模式，提供三層可自由多選組合之雲端防刷卡保護（Google 官方原生 Spend Cap 消費上限、Cloud Monitoring 1–3 分鐘詞元／429 脈搏斷電、多專案共用 90% 抵免額雲端自動熔斷），並支援解除 Spend Cap 鎖定、暫停脈搏斷電與多選重啟帳單（自費繼續執行）。當使用者輸入 /antigravity-agent-platform:setup-guard 或要求設定 Agent Platform、檢查 gcloud 環境、設定 Spend Cap / 脈搏斷電 / 90% 熔斷防刷卡、解除消費上限或重啟專案帳單時觸發。
 ---
 
 # Agent Platform Setup with Multi-Layer Cloud Billing Guard
@@ -29,9 +29,9 @@ description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 m
 
 ### 步驟 1：跨平台環境預檢
 執行預檢腳本，偵測作業系統、gcloud 安裝路徑、沙盒／權限與網路狀態、帳號登入、ADC 狀態、目標專案綁定之帳單帳戶與預設幣別（`billingCurrency`，如 `TWD` 或 `USD`）、同帳單帳戶關聯專案清單（`billingAccountProjects` / `accessibleProjects`）、現有熔斷函式所保護的專案清單（`killSwitchProtectedProjects`），以及**同帳單下尚未納入熔斷保護之裸奔專案（`unprotectedBillingProjects`）與各專案 Vertex AI 配額設定連結（`quotaConsoleUrls`）**：
-> 💡 若當前工作目錄非本外掛根目錄，請將下方指令中的 `skills/agy-agent-platform/scripts/...`（以及步驟 5 的 `cloud-function/...`）替換為實際外掛安裝路徑 `<PLUGIN_DIR>/...`。
+> 💡 若當前工作目錄非本外掛根目錄，請將下方指令中的 `skills/setup-guard/scripts/...`（以及步驟 5 的 `cloud-function/...`）替換為實際外掛安裝路徑 `<PLUGIN_DIR>/...`。
 ```bash
-node skills/agy-agent-platform/scripts/check-env.mjs
+node skills/setup-guard/scripts/check-env.mjs
 ```
 
 根據檢查結果（`status` 與相關布林旗標）分流：
@@ -218,12 +218,12 @@ node skills/agy-agent-platform/scripts/check-env.mjs
 #### 5A. 部署 Google 官方原生消費上限（`Spend Cap`）
 若使用者勾選了 **Spend Cap** 且已確認上限金額與目標服務（可為單一或多專案 × 單一或多服務）：
 ```bash
-node skills/agy-agent-platform/scripts/spend-cap.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --services=<vertex-ai,gemini-api,...> --amount=<USER_CONFIRMED_MONTHLY_CAP>
+node skills/setup-guard/scripts/spend-cap.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --services=<vertex-ai,gemini-api,...> --amount=<USER_CONFIRMED_MONTHLY_CAP>
 ```
 - 腳本會直接呼叫 Cloud Billing Budgets REST API v1（自動對齊帳單幣別、固定 `MONTH` 與 `EXCLUDE_ALL_CREDITS`、設定官方規範的 `50% / 80% / 100%` 門檻與 `enableProjectLevelRecipients: true`），對每個「專案 × 服務」冪等建立或更新 Spend Cap。
 - 若需檢視目前設定與狀態（`CONFIGURED` / `ENFORCED` / `AWAITING_NEXT_PERIOD`）：
   ```bash
-  node skills/agy-agent-platform/scripts/spend-cap.mjs --list --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2>
+  node skills/setup-guard/scripts/spend-cap.mjs --list --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2>
   ```
 
 #### 5B. 部署 Cloud Run 熔斷函式（`billing-kill-switch-fn`）與 90% 共用預算
@@ -231,24 +231,24 @@ node skills/agy-agent-platform/scripts/spend-cap.mjs --target-projects=<TARGET_P
 - **情境 1：勾選了「90% 抵免額雲端預算熔斷」（不論是否同時勾選脈搏斷電）**：
   執行完整 `setup-killswitch.mjs`（會自動建立 Pub/Sub、部署／更新最新 `billing-kill-switch-fn`、綁定全專案 IAM 權限，並建立或更新共用 90% 預算）：
   ```bash
-  node skills/agy-agent-platform/scripts/setup-killswitch.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --amount=<USER_CONFIRMED_AMOUNT> --period=<custom|month>
+  node skills/setup-guard/scripts/setup-killswitch.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --amount=<USER_CONFIRMED_AMOUNT> --period=<custom|month>
   ```
   （亦可使用平台腳本 `bash cloud-function/deploy.sh` 或 `powershell -File "cloud-function/deploy.ps1"` 單獨部署函式；若需覆寫完全不相交之舊預算目標清單，依提示加上 `--sync-targets`。）
 - **情境 2：僅勾選「Cloud Monitoring 1–3 分鐘脈搏斷電」，未勾選「90% 預算熔斷」**：
   使用 `--deploy-function-only` 僅部署 Pub/Sub 主題、`billing-kill-switch-fn` 與 IAM 權限（不建立 90% 預算、不需 `--amount`）：
   ```bash
-  node skills/agy-agent-platform/scripts/setup-killswitch.mjs --deploy-function-only --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID>
+  node skills/setup-guard/scripts/setup-killswitch.mjs --deploy-function-only --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID>
   ```
 - **執行安全演練測試（Dry-Run Verification）**：
   發送 `{"dryRun": true}` 至 Pub/Sub，驗證函式版本（`SOURCE_HASH`）與全部受保護專案之 Cloud Billing API 權限（不會實際拔除帳單）：
   ```bash
-  node skills/agy-agent-platform/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
+  node skills/setup-guard/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
   ```
 
 #### 5C. 部署 `Cloud Monitoring` 1–3 分鐘脈搏斷電
 若使用者勾選了 **Cloud Monitoring 1–3 分鐘脈搏斷電**，在完成 5B 函式部署後執行：
 ```bash
-node skills/agy-agent-platform/scripts/monitoring-guard.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --token-threshold=<2000000> --rate-limit-threshold=<50>
+node skills/setup-guard/scripts/monitoring-guard.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --token-threshold=<2000000> --rate-limit-threshold=<50>
 ```
 - 腳本直接呼叫 Cloud Monitoring API v3（免裝 `gcloud beta` 元件），依安全順序對各目標專案啟用 `monitoring.googleapis.com` → 建立／重用 Pub/Sub 通知通道（自動佈建 `gcp-sa-monitoring-notification` 服務代理）→ 授予該服務代理主題 `roles/pubsub.publisher` → 冪等建立採 `REDUCE_SUM` 的詞元暴衝與 HTTP 429 風暴警報。
 - 當某個目標專案觸發 `open` 事件時，`billing-kill-switch-fn` 預設僅精準解除**該失控專案**的帳單（白名單保護、不誤殺其他正常專案），且絕不會在事件 `closed` 復原時二度拔電。
@@ -257,11 +257,11 @@ node skills/agy-agent-platform/scripts/monitoring-guard.mjs --target-projects=<T
 
 ### 步驟 6：補齊即時防爆配額（Quota）上限、切換 Antigravity 專案與完成提醒
 
-1. **【強烈建議】補齊即時防爆配額（Quota）上限、清理裸奔專案與執行上雲前健檢**：
-   - 向使用者整理完整的防線分工：**上雲前 `cost-audit` 靜態掃描** ＋ **本機 `PreToolUse` 四大類安檢門** ＋ **GCP `Vertex AI API` 配額（Quota）硬煞車** ＋ **雲端三層可選防護（官方 `Spend Cap` ／ `Cloud Monitoring` 1–3 分鐘脈搏斷電 ／ 90% 預算總兜底）**。
+1. **【強烈建議】補齊即時防爆配額（Quota）上限、清理裸奔專案與確認自動掛鉤防線**：
+   - 向使用者整理完整的防線分工：**本機 `SessionStart` 開工自動 0-LLM 靜態成本掃描（0 風險靜默、有風險才提醒）** ＋ **本機 `PreToolUse` 即時安檢門（含危險設定與程式碼寫入把關）** ＋ **GCP `Vertex AI API` 配額（Quota）硬煞車** ＋ **雲端三層可選防護（官方 `Spend Cap` ／ `Cloud Monitoring` 1–3 分鐘脈搏斷電 ／ 90% 預算總兜底）**。
    - 直接從 `check-env.mjs` 的 `quotaConsoleUrls` 列出各專案之配額直達網址（`https://console.cloud.google.com/iam-admin/quotas?project=<TARGET_PROJECT_ID>`），引導於 `Vertex AI API`（`aiplatform.googleapis.com`）調降每分鐘請求數或詞元數上限。
    - 若 `check-env.mjs` 回報 `unprotectedBillingProjects` 非空，主動提醒使用者將使用中專案納入保護，或將閒置專案執行 `gcloud billing projects unlink <IDLE_PROJECT_ID>` 解除綁定。
-   - 告知使用者：本外掛同時已啟用本機 **`cost-guard` `PreToolUse` 四大類通用費用掛鉤**，且未來於任何專案開發或上雲前皆可執行 `/antigravity-agent-platform:cost-audit` 進行 0-LLM 靜態成本掃描。
+   - 告知使用者：本外掛已自動啟用本機 **`cost-guard` `SessionStart` 開工靜默成本掃描**與 **`PreToolUse` 即時費用掛鉤**，無須手動記指令即可在開工、寫碼與執行前攔截常見爆帳風險。
 2. **在 Antigravity 切換至 GCP 專案（隨用即付模式）**：
    - 若在 **Antigravity CLI（`agy`）** 中原先使用個人訂閱登入，可先輸入 `/logout` 登出，再重新登入並切換至上述已受保護的 GCP 專案（或執行 `agy --project <PROJECT_ID>`）。
    - 在 **Antigravity 2.0 桌面版與 IDE** 中，直接於專案選擇器選取受保護的 `<PROJECT_ID>` 即可，無須手動產生 API 金鑰。
@@ -276,7 +276,7 @@ node skills/agy-agent-platform/scripts/monitoring-guard.mjs --target-projects=<T
 當使用者明確要求解除官方 `Spend Cap` 鎖定、暫停／刪除 `Cloud Monitoring` 脈搏斷電、或重啟專案帳單並取消 90% 熔斷（改為自費執行）時，依以下步驟執行：
 
 1. **執行預檢取得受保護與可用專案清單**：
-   執行 `node skills/agy-agent-platform/scripts/check-env.mjs`（若受沙盒阻擋則以非沙盒模式重檢），取得 `killSwitchProtectedProjects`、`billingAccountProjects`、`accessibleProjects`、`billingAccountId`、`openBillingAccounts` 與 `currentProject`。合併專案清單作為多選候選（優先列出 `killSwitchProtectedProjects`）。
+   執行 `node skills/setup-guard/scripts/check-env.mjs`（若受沙盒阻擋則以非沙盒模式重檢），取得 `killSwitchProtectedProjects`、`billingAccountProjects`、`accessibleProjects`、`billingAccountId`、`openBillingAccounts` 與 `currentProject`。合併專案清單作為多選候選（優先列出 `killSwitchProtectedProjects`）。
 
 2. **【強制詢問】確認解除類型、多選目標專案與自費風險**：
    - 呼叫 `ask_question` 讓使用者多選目標專案（`"is_multi_select": true`）、選擇欲執行的解除項目（可複選），並**強制附上自費風險確認單選題**：
@@ -317,15 +317,15 @@ node skills/agy-agent-platform/scripts/monitoring-guard.mjs --target-projects=<T
    - 若使用者選擇取消操作，立即停止並維持現有保護。
    - **解除官方 `Spend Cap` 鎖定**（當月恢復服務，通常約 1 小時內生效，下個曆月自動重啟上限）：
      ```bash
-     node skills/agy-agent-platform/scripts/spend-cap.mjs --lift --target-projects=<PROJECT_1>,<PROJECT_2> --billing-account=<BILLING_ACCOUNT_ID>
+     node skills/setup-guard/scripts/spend-cap.mjs --lift --target-projects=<PROJECT_1>,<PROJECT_2> --billing-account=<BILLING_ACCOUNT_ID>
      ```
      （若要徹底移除而非僅當月解除，改用 `--delete --force-lift-first`。）
    - **暫停或刪除 `Cloud Monitoring` 脈搏斷電警報**（暫停用 `--disable`，刪除用 `--delete`）：
      ```bash
-     node skills/agy-agent-platform/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
+     node skills/setup-guard/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
      ```
    - **重啟指定專案帳單並取消 90% 熔斷**（先撤銷拔電 IAM 再重連帳單，並精準更新／刪除預算與熔斷函式）：
      ```bash
-     node skills/agy-agent-platform/scripts/setup-killswitch.mjs --resume-billing --target-projects=<PROJECT_1>,<PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
+     node skills/setup-guard/scripts/setup-killswitch.mjs --resume-billing --target-projects=<PROJECT_1>,<PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
      ```
      （若 `billingAccountId` 為空且本機僅有一個開放中的帳單帳戶，請省略 `--billing-account` 旗標由腳本自動偵測，切勿傳入空的 `--billing-account=`。）

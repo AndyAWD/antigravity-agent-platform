@@ -4,8 +4,8 @@ import {
   classifyGcloudError,
   detectGcloud,
   summarizeGcloudError
-} from '../skills/agy-agent-platform/scripts/gcloud-utils.mjs';
-import { checkEnv } from '../skills/agy-agent-platform/scripts/check-env.mjs';
+} from '../skills/setup-guard/scripts/gcloud-utils.mjs';
+import { checkEnv } from '../skills/setup-guard/scripts/check-env.mjs';
 
 const MACOS_SANDBOX_GCLOUD_STDERR = `ERROR: gcloud failed to load. This usually indicates corruption in your gcloud installation or problems with your Python interpreter.
 

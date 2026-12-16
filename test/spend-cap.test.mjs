@@ -13,7 +13,7 @@ import {
   parseServiceList,
   parseSpendCapCliArgs,
   resolveEligibleService
-} from '../skills/agy-agent-platform/scripts/spend-cap.mjs';
+} from '../skills/setup-guard/scripts/spend-cap.mjs';
 
 function createMockFetchResponse({ ok = true, status = 200, body = {} } = {}) {
   const raw = typeof body === 'string' ? body : JSON.stringify(body);

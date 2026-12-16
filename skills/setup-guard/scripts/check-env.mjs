@@ -67,7 +67,7 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     creditCheckNote:
       'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。設定 90% 預算警報前，必須先使用 ask_question 多選確認目標 Google Cloud 專案，並詢問使用者目前剩餘可用抵免額總額與計算區間 (custom/month)。',
     costGuardReminder:
-      '雲端防護支援三層自由組合：官方原生 Spend Cap（數分鐘暫停指定服務新請求）、Cloud Monitoring 脈搏斷電（1–3 分鐘詞元／429 暴衝拔除專案帳單）與 90% 預算熔斷（跨日全服務兜底）；另請搭配 quotaConsoleUrls 調降 Vertex AI API 每分鐘配額、清理未保護專案帳單並執行 /antigravity-agent-platform:cost-audit。',
+      '雲端防護支援三層自由組合：官方原生 Spend Cap（數分鐘暫停指定服務新請求）、Cloud Monitoring 脈搏斷電（1–3 分鐘詞元／429 暴衝拔除專案帳單）與 90% 預算熔斷（跨日全服務兜底）；另請搭配 quotaConsoleUrls 調降 Vertex AI API 每分鐘配額與清理未保護專案帳單，本機並已自動啟用 SessionStart 靜默成本掃描與 PreToolUse 費用安檢門。',
     recommendation: ''
   };
 

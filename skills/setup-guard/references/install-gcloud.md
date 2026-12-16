@@ -8,7 +8,7 @@
 
 先執行預檢腳本獲取系統狀態：
 ```bash
-node skills/agy-agent-platform/scripts/check-env.mjs
+node skills/setup-guard/scripts/check-env.mjs
 ```
 
 ### 預檢狀態與常見誤判排查

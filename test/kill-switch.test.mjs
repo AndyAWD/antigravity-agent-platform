@@ -17,7 +17,7 @@ import {
   resolveBudgetMatch,
   resumeProjectsBilling,
   setupKillSwitch
-} from '../skills/agy-agent-platform/scripts/setup-killswitch.mjs';
+} from '../skills/setup-guard/scripts/setup-killswitch.mjs';
 
 function encodePubSubEvent(payload) {
   return {

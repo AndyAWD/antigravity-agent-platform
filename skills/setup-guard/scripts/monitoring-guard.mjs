@@ -399,7 +399,7 @@ function verifyKillSwitchFunctionReady({
   } catch {
     return {
       ok: false,
-      error: `控制專案 (${controlProjectId}) 尚未部署熔斷函式 (${functionName})。請先執行：node skills/agy-agent-platform/scripts/setup-killswitch.mjs --deploy-function-only --target-projects=${targetProjectIds.join(',')} --control-project=${controlProjectId}`
+      error: `控制專案 (${controlProjectId}) 尚未部署熔斷函式 (${functionName})。請先執行：node skills/setup-guard/scripts/setup-killswitch.mjs --deploy-function-only --target-projects=${targetProjectIds.join(',')} --control-project=${controlProjectId}`
     };
   }
 

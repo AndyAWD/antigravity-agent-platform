@@ -443,7 +443,7 @@ export function setupKillSwitch({
   if (!deployFunctionOnly && (!budgetAmount || String(budgetAmount).trim() === '')) {
     console.error('❌ 錯誤：未指定抵免額預算金額 (budgetAmount)！');
     console.error('💡 Google Cloud API 未開放自動查詢促銷抵免額餘額，請先使用 ask_question 詢問使用者抵免額總額，再以 --amount=<金額> 執行：');
-    console.error('   node skills/agy-agent-platform/scripts/setup-killswitch.mjs --amount=10 --period=month');
+    console.error('   node skills/setup-guard/scripts/setup-killswitch.mjs --amount=10 --period=month');
     console.error('   （若僅需部署 Cloud Monitoring 脈搏斷電所需的熔斷函式而不建立 90% 預算，請加上 --deploy-function-only）');
     return false;
   }
