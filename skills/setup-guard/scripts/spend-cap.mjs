@@ -8,6 +8,11 @@ import {
   summarizeGcloudError
 } from './gcloud-utils.mjs';
 import { parseProjectIdList } from './setup-killswitch.mjs';
+import {
+  buildGuardLabelUpdates,
+  deriveSpendCapLabelState,
+  syncProjectGuardLabels
+} from './project-labels.mjs';
 
 const BILLING_BUDGETS_API_BASE = 'https://billingbudgets.googleapis.com/v1';
 
@@ -510,7 +515,8 @@ function resolveGcloudContext({
     billingAccountId: resolvedBa,
     detectedCurrency,
     quotaProjectId: resolvedQuotaProject,
-    accessToken: tokenRes.token
+    accessToken: tokenRes.token,
+    execSyncImpl
   };
 }
 
@@ -640,11 +646,18 @@ export async function configureSpendCaps({
     return { ok: false, error: err.message, results: [] };
   }
 
+  const simulatedBudgets = existingBudgets.map((b) => ({
+    ...b,
+    budgetFilter: b?.budgetFilter ? { ...b.budgetFilter } : b?.budgetFilter,
+    spendCap: b?.spendCap ? { ...b.spendCap } : b?.spendCap
+  }));
   const results = [];
+  const labelSyncs = [];
   let hadErrors = false;
 
   for (const pid of ctx.targetProjectIds) {
     const projectNumber = ctx.projectNumbers.get(pid);
+    let projectMutated = false;
     for (const svc of parsedServices.services) {
       const payload = buildSpendCapBudgetPayload({
         projectNumber,
@@ -701,6 +714,11 @@ export async function configureSpendCaps({
             `✅ 已更新官方 Spend Cap：專案 ${pid} × ${svc.displayName} = ${parsedAmount.numericStr} ${parsedAmount.currencyCode}/月 (${updated.name || existing.name})`
           );
           results.push({ projectId: pid, service: svc.key, action: 'updated', name: updated.name || existing.name });
+          projectMutated = true;
+          const simTarget = simulatedBudgets.find((b) => b.name === existing.name);
+          if (simTarget) {
+            simTarget.spendCap = { inputState: 'CONFIGURED', outputState: 'CONFIGURED' };
+          }
         } else {
           const created = await callBillingBudgetsApi({
             url: `${BILLING_BUDGETS_API_BASE}/billingAccounts/${encodeURIComponent(ctx.billingAccountId)}/budgets`,
@@ -714,6 +732,12 @@ export async function configureSpendCaps({
             `✅ 已建立官方 Spend Cap：專案 ${pid} × ${svc.displayName} = ${parsedAmount.numericStr} ${parsedAmount.currencyCode}/月 (${created.name || 'created'})`
           );
           results.push({ projectId: pid, service: svc.key, action: 'created', name: created.name || '' });
+          projectMutated = true;
+          simulatedBudgets.push({
+            name: created.name || '',
+            budgetFilter: payload.budgetFilter,
+            spendCap: { inputState: 'CONFIGURED', outputState: 'CONFIGURED' }
+          });
         }
       } catch (err) {
         hadErrors = true;
@@ -721,9 +745,21 @@ export async function configureSpendCaps({
         results.push({ projectId: pid, service: svc.key, action: 'failed', error: err.message });
       }
     }
+
+    if (projectMutated) {
+      const nextSpendCapState = deriveSpendCapLabelState(simulatedBudgets, projectNumber);
+      labelSyncs.push(
+        syncProjectGuardLabels({
+          gcloud: ctx.gcloud,
+          projectId: pid,
+          labels: buildGuardLabelUpdates({ spendCap: nextSpendCapState }),
+          execSyncImpl: ctx.execSyncImpl
+        })
+      );
+    }
   }
 
-  return { ok: !hadErrors, billingAccountId: ctx.billingAccountId, results };
+  return { ok: !hadErrors, billingAccountId: ctx.billingAccountId, results, labelSyncs };
 }
 
 /**
@@ -791,14 +827,31 @@ export async function liftSpendCaps({
     return { ok: true, lifted: [], skipped: [] };
   }
 
+  const simulatedBudgets = existingBudgets.map((b) => ({
+    ...b,
+    budgetFilter: b?.budgetFilter ? { ...b.budgetFilter } : b?.budgetFilter,
+    spendCap: b?.spendCap ? { ...b.spendCap } : b?.spendCap
+  }));
+  const filterToProjectId = new Map();
+  for (const [pid, pNum] of ctx.projectNumbers.entries()) {
+    filterToProjectId.set(`projects/${pNum}`, pid);
+  }
+
   const lifted = [];
   const skipped = [];
+  const labelSyncs = [];
+  const touchedProjects = new Set();
   let hadErrors = false;
 
   for (const b of candidates) {
+    const bProjects = b?.budgetFilter?.projects || [];
     if (b?.spendCap?.inputState === 'AWAITING_NEXT_PERIOD' && b?.spendCap?.outputState !== 'ENFORCED') {
       console.log(`ℹ️ ${b.displayName || b.name} 已處於 AWAITING_NEXT_PERIOD 狀態，無需重複解除。`);
       skipped.push(b.name);
+      for (const pFilter of bProjects) {
+        const pid = filterToProjectId.get(pFilter);
+        if (pid) touchedProjects.add(pid);
+      }
       continue;
     }
     try {
@@ -814,13 +867,34 @@ export async function liftSpendCaps({
         `✅ 已解除 Spend Cap 鎖定：${b.displayName || b.name} -> AWAITING_NEXT_PERIOD（當月恢復服務，下個曆月自動重啟上限）。`
       );
       lifted.push(b.name);
+      const simTarget = simulatedBudgets.find((item) => item.name === b.name);
+      if (simTarget) {
+        simTarget.spendCap = { inputState: 'AWAITING_NEXT_PERIOD', outputState: 'AWAITING_NEXT_PERIOD' };
+      }
+      for (const pFilter of bProjects) {
+        const pid = filterToProjectId.get(pFilter);
+        if (pid) touchedProjects.add(pid);
+      }
     } catch (err) {
       hadErrors = true;
       console.error(`❌ 解除 Spend Cap (${b.name}) 失敗：${err.message}`);
     }
   }
 
-  return { ok: !hadErrors, lifted, skipped };
+  for (const pid of touchedProjects) {
+    const projectNumber = ctx.projectNumbers.get(pid);
+    const nextSpendCapState = deriveSpendCapLabelState(simulatedBudgets, projectNumber);
+    labelSyncs.push(
+      syncProjectGuardLabels({
+        gcloud: ctx.gcloud,
+        projectId: pid,
+        labels: buildGuardLabelUpdates({ spendCap: nextSpendCapState }),
+        execSyncImpl: ctx.execSyncImpl
+      })
+    );
+  }
+
+  return { ok: !hadErrors, lifted, skipped, labelSyncs };
 }
 
 /**
@@ -887,7 +961,19 @@ export async function deleteSpendCaps({
     return { ok: true, deleted: [] };
   }
 
+  const remainingBudgets = existingBudgets.map((b) => ({
+    ...b,
+    budgetFilter: b?.budgetFilter ? { ...b.budgetFilter } : b?.budgetFilter,
+    spendCap: b?.spendCap ? { ...b.spendCap } : b?.spendCap
+  }));
+  const filterToProjectId = new Map();
+  for (const [pid, pNum] of ctx.projectNumbers.entries()) {
+    filterToProjectId.set(`projects/${pNum}`, pid);
+  }
+
   const deleted = [];
+  const labelSyncs = [];
+  const touchedProjects = new Set();
   let hadErrors = false;
 
   for (const b of candidates) {
@@ -920,13 +1006,34 @@ export async function deleteSpendCaps({
       });
       console.log(`✅ 已刪除 Spend Cap 預算：${b.displayName || b.name}`);
       deleted.push(b.name);
+      const removeIdx = remainingBudgets.findIndex((item) => item.name === b.name);
+      if (removeIdx >= 0) {
+        remainingBudgets.splice(removeIdx, 1);
+      }
+      for (const pFilter of b?.budgetFilter?.projects || []) {
+        const pid = filterToProjectId.get(pFilter);
+        if (pid) touchedProjects.add(pid);
+      }
     } catch (err) {
       hadErrors = true;
       console.error(`❌ 刪除 Spend Cap (${b.name}) 失敗：${err.message}`);
     }
   }
 
-  return { ok: !hadErrors, deleted };
+  for (const pid of touchedProjects) {
+    const projectNumber = ctx.projectNumbers.get(pid);
+    const nextSpendCapState = deriveSpendCapLabelState(remainingBudgets, projectNumber);
+    labelSyncs.push(
+      syncProjectGuardLabels({
+        gcloud: ctx.gcloud,
+        projectId: pid,
+        labels: buildGuardLabelUpdates({ spendCap: nextSpendCapState }),
+        execSyncImpl: ctx.execSyncImpl
+      })
+    );
+  }
+
+  return { ok: !hadErrors, deleted, labelSyncs };
 }
 
 export async function runSpendCapCli(argv = process.argv.slice(2), deps = {}) {

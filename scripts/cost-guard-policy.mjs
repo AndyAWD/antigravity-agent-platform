@@ -235,7 +235,7 @@ export function buildVertexQuotaConsoleUrl(projectId) {
 }
 
 /**
- * 計算同帳單帳戶下「已啟用帳單但尚未納入 90% 熔斷保護」的裸奔專案清單
+ * 計算同帳單帳戶下「已啟用帳單但尚未受任一層雲端防護（Spend Cap／脈搏斷電／90% 預算）」的裸奔專案清單
  */
 export function computeUnprotectedBillingProjects(billingAccountProjects = [], protectedProjects = []) {
   const protectedSet = new Set(

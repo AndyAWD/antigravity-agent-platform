@@ -10,6 +10,7 @@ import {
   formatShellCmd,
   summarizeGcloudError
 } from './gcloud-utils.mjs';
+import { buildGuardLabelUpdates, syncProjectGuardLabels } from './project-labels.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -785,6 +786,14 @@ export function setupKillSwitch({
   }
 
   if (deployFunctionOnly) {
+    for (const pid of resolvedTargetProjectIds) {
+      syncProjectGuardLabels({
+        gcloud,
+        projectId: pid,
+        labels: buildGuardLabelUpdates({ managed: true }),
+        execSyncImpl
+      });
+    }
     console.log(
       `✅ 熔斷函式 (${functionName})、Pub/Sub 主題 (${fullTopic}) 與 IAM 解綁權限已就緒（保護專案: ${resolvedTargetProjectIds.join(', ')}），可接續串接 Cloud Monitoring 脈搏警報！`
     );
@@ -846,6 +855,26 @@ export function setupKillSwitch({
       ].join(' ');
       execSyncImpl(createCmd, { stdio: 'inherit', windowsHide: true });
       console.log(`✅ 90% 預算警示與 Pub/Sub 串接建立成功 (${numericAmount} ${finalCurrency}，區間: ${periodLabel}，90% 觸發點: ${threshold90} ${finalCurrency}，涵蓋專案: ${resolvedTargetProjectIds.join(', ')})！`);
+    }
+
+    for (const pid of resolvedTargetProjectIds) {
+      syncProjectGuardLabels({
+        gcloud,
+        projectId: pid,
+        labels: buildGuardLabelUpdates({ budgetGuard: 'active' }),
+        execSyncImpl
+      });
+    }
+    const nextTargetSet = new Set(resolvedTargetProjectIds);
+    for (const oldPid of deployedTargets) {
+      if (!nextTargetSet.has(oldPid)) {
+        syncProjectGuardLabels({
+          gcloud,
+          projectId: oldPid,
+          labels: buildGuardLabelUpdates({ budgetGuard: 'off' }),
+          execSyncImpl
+        });
+      }
     }
     return true;
   } catch (err) {
@@ -1148,8 +1177,11 @@ export function resumeProjectsBilling({
     console.error(`❌ 讀取既有熔斷預算失敗（請至 Google Cloud 控制台確認並手動調整）：${summary || '未知錯誤'}`);
   }
 
+  const budgetRemovedProjectIds = new Set();
+
   if (budgetsListed && onTopicBudgets.length > 0) {
     const resumeProjectFilters = new Set();
+    const filterToResumeProjectId = new Map();
     let numberLookupFailed = false;
     for (const pid of resolvedResumeIds) {
       try {
@@ -1159,7 +1191,9 @@ export function resumeProjectsBilling({
           windowsHide: true
         }).trim();
         if (pNum) {
-          resumeProjectFilters.add(`projects/${pNum}`);
+          const filterStr = `projects/${pNum}`;
+          resumeProjectFilters.add(filterStr);
+          filterToResumeProjectId.set(filterStr, pid);
         } else {
           numberLookupFailed = true;
         }
@@ -1185,6 +1219,9 @@ export function resumeProjectsBilling({
                 { stdio: 'inherit', windowsHide: true }
               );
               console.log(`✅ 已刪除舊版 90% 熔斷預算 (${budgetId})`);
+              for (const pid of removedFromFn) {
+                budgetRemovedProjectIds.add(pid);
+              }
             } catch (err) {
               hadErrors = true;
               console.error(`❌ 刪除舊版預算 (${budgetId}) 失敗，請至 Google Cloud 控制台手動移除。`);
@@ -1197,8 +1234,8 @@ export function resumeProjectsBilling({
           continue;
         }
 
-        const intersects = existingFilters.some((f) => resumeProjectFilters.has(f));
-        if (!intersects) {
+        const matchedFilters = existingFilters.filter((f) => resumeProjectFilters.has(f));
+        if (matchedFilters.length === 0) {
           continue;
         }
 
@@ -1226,6 +1263,10 @@ export function resumeProjectsBilling({
               { stdio: 'inherit', windowsHide: true }
             );
             console.log(`✅ 已更新熔斷預算 (${budgetId}) 過濾範圍，移除已取消熔斷之專案（剩餘 ${nextFilters.length} 個專案）。`);
+            for (const f of matchedFilters) {
+              const pid = filterToResumeProjectId.get(f);
+              if (pid) budgetRemovedProjectIds.add(pid);
+            }
           } catch (err) {
             hadErrors = true;
             const summary = summarizeGcloudError(extractExecErrorOutput(err));
@@ -1238,6 +1279,10 @@ export function resumeProjectsBilling({
               { stdio: 'inherit', windowsHide: true }
             );
             console.log(`✅ 已刪除 90% 熔斷預算 (${budgetId})`);
+            for (const f of matchedFilters) {
+              const pid = filterToResumeProjectId.get(f);
+              if (pid) budgetRemovedProjectIds.add(pid);
+            }
           } catch (err) {
             hadErrors = true;
             const summary = summarizeGcloudError(extractExecErrorOutput(err));
@@ -1320,6 +1365,18 @@ export function resumeProjectsBilling({
   if (hadErrors) {
     console.error('⚠️ 重啟帳單已完成，但部分預算或熔斷函式清理步驟發生錯誤，請依上述訊息確認。');
     return false;
+  }
+
+  const budgetGuardDisabledIds = new Set([...removedFromFn, ...budgetRemovedProjectIds]);
+  for (const pid of resolvedResumeIds) {
+    if (budgetGuardDisabledIds.has(pid)) {
+      syncProjectGuardLabels({
+        gcloud,
+        projectId: pid,
+        labels: buildGuardLabelUpdates({ budgetGuard: 'off' }),
+        execSyncImpl
+      });
+    }
   }
 
   if (deployed && removedFromFn.length > 0 && remainingFnTargets.length > 0) {

@@ -14,6 +14,7 @@ import {
   buildVertexQuotaConsoleUrl,
   computeUnprotectedBillingProjects
 } from '../../../scripts/cost-guard-policy.mjs';
+import { parseProjectGuardLabels } from './project-labels.mjs';
 
 /**
  * 跨平台環境預檢腳本 (Check Environment)
@@ -60,6 +61,8 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     accessibleProjects: [],
     killSwitchFunctionDeployed: false,
     killSwitchProtectedProjects: [],
+    protectedProjects: [],
+    projectGuardStatus: {},
     unprotectedBillingProjects: [],
     quotaConsoleUrls: {},
     killSwitchSourceHash: '',
@@ -100,7 +103,10 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     }
   }
 
-  // 2. 僅在 gcloud 可執行時查詢登入身分、預設專案、帳單帳戶幣別與熔斷函式狀態
+  const rawProjectLabelsById = new Map();
+  let projectsListFetched = false;
+
+  // 2. 僅在 gcloud 可執行時查詢登入身分、預設專案、帳單帳戶幣別、熔斷函式與專案防護標籤狀態
   if (result.gcloudInstalled && result.gcloudRunnable) {
     const gCmd = formatShellCmd(result.gcloudPath);
 
@@ -220,7 +226,7 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
       !result.configAccessBlocked
     ) {
       const accessibleRaw = runGcloudQuery(
-        `${gCmd} projects list --limit=50 --format="json(projectId,name,projectNumber)"`,
+        `${gCmd} projects list --limit=50 --format="json(projectId,name,projectNumber,labels)"`,
         '查詢可存取 GCP 專案清單',
         { checkNetwork: true }
       );
@@ -228,6 +234,12 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
         try {
           const items = JSON.parse(accessibleRaw);
           if (Array.isArray(items)) {
+            projectsListFetched = true;
+            for (const item of items) {
+              if (item && item.projectId && item.labels && typeof item.labels === 'object') {
+                rawProjectLabelsById.set(item.projectId, item.labels);
+              }
+            }
             result.accessibleProjects = items
               .filter((item) => item && item.projectId)
               .map((item) => ({
@@ -237,6 +249,71 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
               }));
           }
         } catch (e) {}
+      }
+    }
+
+    // 2.5 查詢 GCP 專案層級防護標籤（agy_managed / agy_spend_cap / agy_pulse_guard / agy_budget_guard）
+    const needsLabelScan =
+      result.billingAccountProjects.length > 0 ||
+      Boolean(result.currentProject) ||
+      result.killSwitchProtectedProjects.length > 0;
+
+    if (
+      !projectsListFetched &&
+      needsLabelScan &&
+      result.authenticatedAccount &&
+      !result.networkBlocked &&
+      !result.configAccessBlocked
+    ) {
+      const projectLabelsRaw = runGcloudQuery(
+        `${gCmd} projects list --limit=200 --format="json(projectId,labels)"`,
+        '查詢 GCP 專案防護標籤',
+        { checkNetwork: true }
+      );
+      if (projectLabelsRaw && projectLabelsRaw.trim()) {
+        try {
+          const items = JSON.parse(projectLabelsRaw);
+          if (Array.isArray(items)) {
+            projectsListFetched = true;
+            for (const item of items) {
+              if (item && item.projectId) {
+                rawProjectLabelsById.set(
+                  item.projectId,
+                  item.labels && typeof item.labels === 'object' ? item.labels : {}
+                );
+              }
+            }
+          }
+        } catch (e) {}
+      }
+    }
+
+    if (
+      projectsListFetched &&
+      result.billingAccountProjects.length > 0 &&
+      !result.networkBlocked &&
+      !result.configAccessBlocked
+    ) {
+      const missingLabelProjects = result.billingAccountProjects
+        .map((item) => item?.projectId)
+        .filter((pid) => pid && !rawProjectLabelsById.has(pid));
+      if (missingLabelProjects.length > 0 && missingLabelProjects.length <= 10) {
+        for (const pid of missingLabelProjects) {
+          const descRaw = runGcloudQuery(
+            `${gCmd} projects describe ${pid} --format="json(projectId,labels)"`,
+            `查詢專案 (${pid}) 標籤`,
+            { checkNetwork: true }
+          );
+          if (descRaw && descRaw.trim()) {
+            try {
+              const desc = JSON.parse(descRaw);
+              rawProjectLabelsById.set(
+                pid,
+                desc?.labels && typeof desc.labels === 'object' ? desc.labels : {}
+              );
+            } catch (e) {}
+          }
+        }
       }
     }
 
@@ -308,15 +385,62 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     result.adcAccessBlocked = true;
   }
 
-  // 3.5 彙整同帳單帳戶下的未受保護裸奔專案與 Vertex AI 配額頁面直達連結
+  // 3.5 彙整各專案之多層防護標籤狀態、同帳單未受保護專案與 Vertex AI 配額頁面直達連結
+  const killSwitchProtectedSet = new Set(result.killSwitchProtectedProjects);
+  const allKnownProjects = new Set();
+  if (result.currentProject) {
+    allKnownProjects.add(result.currentProject);
+  }
+  for (const item of result.billingAccountProjects) {
+    if (item?.projectId) allKnownProjects.add(item.projectId);
+  }
+  for (const pid of result.killSwitchProtectedProjects) {
+    allKnownProjects.add(pid);
+  }
+  for (const item of result.accessibleProjects) {
+    if (item?.projectId) allKnownProjects.add(item.projectId);
+  }
+
+  const protectedProjectsSet = new Set();
+  for (const pid of allKnownProjects) {
+    const parsed = parseProjectGuardLabels(rawProjectLabelsById.get(pid));
+    const protectedByKillSwitchFn = killSwitchProtectedSet.has(pid);
+    const isProtected = parsed.isProtectedByLabels || protectedByKillSwitchFn;
+    result.projectGuardStatus[pid] = {
+      managed: parsed.managed,
+      spendCap: parsed.spendCap,
+      pulseGuard: parsed.pulseGuard,
+      budgetGuard: parsed.budgetGuard,
+      activeLayers: parsed.activeLayers,
+      protectedByKillSwitchFn,
+      protected: isProtected
+    };
+    if (isProtected) {
+      protectedProjectsSet.add(pid);
+    }
+  }
+  result.protectedProjects = [...protectedProjectsSet];
+
   if (result.billingAccountProjects.length > 0) {
     result.unprotectedBillingProjects = computeUnprotectedBillingProjects(
       result.billingAccountProjects,
-      result.killSwitchProtectedProjects
+      result.protectedProjects
     );
     if (result.unprotectedBillingProjects.length > 0) {
+      const inactiveNotes = [];
+      for (const pid of result.unprotectedBillingProjects) {
+        const st = result.projectGuardStatus[pid];
+        if (!st) continue;
+        const notes = [];
+        if (st.spendCap === 'lifted') notes.push('Spend Cap=lifted');
+        if (st.pulseGuard === 'paused') notes.push('脈搏=paused');
+        if (notes.length > 0) {
+          inactiveNotes.push(`${pid} (${notes.join(', ')})`);
+        }
+      }
+      const inactiveHint = inactiveNotes.length > 0 ? `；其中暫停／當月解除中：${inactiveNotes.join('、')}` : '';
       result.checkWarnings.push(
-        `同一帳單帳戶 (${result.billingAccountId || 'unknown'}) 下尚有 ${result.unprotectedBillingProjects.length} 個已啟用帳單但未納入 90% 熔斷保護之專案：${result.unprotectedBillingProjects.join(', ')}。建議將使用中專案納入熔斷保護，或先解除閒置專案帳單綁定。`
+        `同一帳單帳戶 (${result.billingAccountId || 'unknown'}) 下尚有 ${result.unprotectedBillingProjects.length} 個已啟用帳單但尚未啟用任何雲端防護（Spend Cap／脈搏斷電／90% 預算）之專案：${result.unprotectedBillingProjects.join(', ')}${inactiveHint}。建議將使用中專案納入防護，或先解除閒置專案帳單綁定。`
       );
     }
   }
@@ -325,7 +449,7 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
   if (result.currentProject) {
     quotaTargetProjects.add(result.currentProject);
   }
-  for (const pid of result.killSwitchProtectedProjects) {
+  for (const pid of result.protectedProjects) {
     quotaTargetProjects.add(pid);
   }
   for (const item of result.billingAccountProjects) {

@@ -8,6 +8,7 @@ import {
   summarizeGcloudError
 } from './gcloud-utils.mjs';
 import { computeSourceHash, parseProjectIdList } from './setup-killswitch.mjs';
+import { buildGuardLabelUpdates, syncProjectGuardLabels } from './project-labels.mjs';
 
 const MONITORING_API_BASE = 'https://monitoring.googleapis.com/v3';
 
@@ -646,13 +647,20 @@ export async function setupMonitoringGuard({
       console.log(
         `✅ 專案 (${pid}) 1–3 分鐘脈搏斷電已就緒 (${policyAction})：詞元>${parsedTokenThreshold} / 429>${parsedRateThreshold}（每 ${normalizedAlignment}）-> ${fullTopic}`
       );
+      const labelSync = syncProjectGuardLabels({
+        gcloud: ctx.gcloud,
+        projectId: pid,
+        labels: buildGuardLabelUpdates({ pulseGuard: 'active' }),
+        execSyncImpl: ctx.execSyncImpl
+      });
       results.push({
         projectId: pid,
         channelName: channel.name,
         channelAction,
         policyName: savedPolicy?.name || managedPolicy?.name || '',
         policyAction,
-        monitoringServiceAgent: monitoringSa
+        monitoringServiceAgent: monitoringSa,
+        labelSync
       });
     } catch (err) {
       hadErrors = true;
@@ -716,6 +724,7 @@ export async function setMonitoringGuardsEnabled({ targetProjectIds = [], enable
   }
 
   const updated = [];
+  const labelSyncs = [];
   let hadErrors = false;
   for (const pid of ctx.targetProjectIds) {
     try {
@@ -743,13 +752,21 @@ export async function setMonitoringGuardsEnabled({ targetProjectIds = [], enable
         console.log(`✅ 已${enabled ? '啟用' : '暫停'}脈搏斷電警報：${p.displayName || p.name}`);
         updated.push({ projectId: pid, name: p.name, enabled: Boolean(enabled) });
       }
+      labelSyncs.push(
+        syncProjectGuardLabels({
+          gcloud: ctx.gcloud,
+          projectId: pid,
+          labels: buildGuardLabelUpdates({ pulseGuard: enabled ? 'active' : 'paused' }),
+          execSyncImpl: ctx.execSyncImpl
+        })
+      );
     } catch (err) {
       hadErrors = true;
       console.error(`❌ ${enabled ? '啟用' : '暫停'}專案 (${pid}) 脈搏斷電警報失敗：${err.message}`);
     }
   }
 
-  return { ok: !hadErrors, updated };
+  return { ok: !hadErrors, updated, labelSyncs };
 }
 
 /**
@@ -764,6 +781,7 @@ export async function deleteMonitoringGuards({ targetProjectIds = [], deps = {} 
   }
 
   const deleted = [];
+  const labelSyncs = [];
   let hadErrors = false;
   for (const pid of ctx.targetProjectIds) {
     try {
@@ -790,13 +808,21 @@ export async function deleteMonitoringGuards({ targetProjectIds = [], deps = {} 
         console.log(`✅ 已刪除脈搏斷電警報：${p.displayName || p.name}`);
         deleted.push({ projectId: pid, name: p.name });
       }
+      labelSyncs.push(
+        syncProjectGuardLabels({
+          gcloud: ctx.gcloud,
+          projectId: pid,
+          labels: buildGuardLabelUpdates({ pulseGuard: 'off' }),
+          execSyncImpl: ctx.execSyncImpl
+        })
+      );
     } catch (err) {
       hadErrors = true;
       console.error(`❌ 刪除專案 (${pid}) 脈搏斷電警報失敗：${err.message}`);
     }
   }
 
-  return { ok: !hadErrors, deleted };
+  return { ok: !hadErrors, deleted, labelSyncs };
 }
 
 export async function runMonitoringGuardCli(argv = process.argv.slice(2), deps = {}) {
