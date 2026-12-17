@@ -369,3 +369,130 @@ test('listSpendCaps 與 deleteSpendCaps: 正確分頁過濾並於 ENFORCED 狀�
   assert.equal(delRes.ok, true);
   assert.deepEqual(delMethods, ['GET', 'DELETE']);
 });
+
+test('spend-cap 專案標籤同步: 新建寫 active、部分解除維持 active、全部解除寫 lifted、部分刪除寫剩餘狀態、全刪寫 off', async () => {
+  const gcloudCmds = [];
+  const execSyncImpl = (cmd) => {
+    gcloudCmds.push(cmd);
+    if (cmd.includes('billing projects describe proj-a')) {
+      return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
+    }
+    if (cmd.includes('projects describe proj-a')) return '111\n';
+    if (cmd.includes('billing accounts describe 01BA-111')) return JSON.stringify({ currencyCode: 'TWD' });
+    if (cmd.includes('auth print-access-token')) return 'mock-token\n';
+    return '';
+  };
+
+  // 1. 新建 Spend Cap -> agy_managed=true,agy_spend_cap=active
+  const createRes = await configureSpendCaps({
+    targetProjectIds: ['proj-a'],
+    services: 'vertex-ai',
+    amount: '500',
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: [] } });
+        return createMockFetchResponse({ body: { name: 'billingAccounts/01BA-111/budgets/cap-v' } });
+      }
+    })
+  });
+  assert.equal(createRes.ok, true);
+  assert.ok(
+    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=active'))
+  );
+
+  // 2. 專案同時有 vertex-ai 與 gemini-api，僅 --lift vertex-ai -> 因 gemini-api 仍生效，標籤應維持 active
+  gcloudCmds.length = 0;
+  const twoCaps = [
+    {
+      name: 'billingAccounts/01BA-111/budgets/cap-v',
+      displayName: 'Spend Cap: Vertex AI',
+      budgetFilter: { projects: ['projects/111'], services: ['services/C7E2-9256-1C43'] },
+      spendCap: { inputState: 'CONFIGURED', outputState: 'ENFORCED' }
+    },
+    {
+      name: 'billingAccounts/01BA-111/budgets/cap-g',
+      displayName: 'Spend Cap: Gemini API',
+      budgetFilter: { projects: ['projects/111'], services: ['services/AEFD-7695-64FA'] },
+      spendCap: { inputState: 'CONFIGURED', outputState: 'CONFIGURED' }
+    }
+  ];
+  const partialLiftRes = await liftSpendCaps({
+    targetProjectIds: ['proj-a'],
+    services: 'vertex-ai',
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: twoCaps } });
+        return createMockFetchResponse({ body: {} });
+      }
+    })
+  });
+  assert.equal(partialLiftRes.ok, true);
+  assert.ok(
+    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=active'))
+  );
+
+  // 3. 全部 --lift -> 所有 Spend Cap 皆為 AWAITING_NEXT_PERIOD，標籤應更新為 lifted
+  gcloudCmds.length = 0;
+  const fullLiftRes = await liftSpendCaps({
+    targetProjectIds: ['proj-a'],
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: twoCaps } });
+        return createMockFetchResponse({ body: {} });
+      }
+    })
+  });
+  assert.equal(fullLiftRes.ok, true);
+  assert.ok(
+    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=lifted'))
+  );
+
+  // 4. 刪除 vertex-ai 後僅剩已 lifted 的 gemini-api -> 標籤應為 lifted；刪除最後一筆後 -> off
+  gcloudCmds.length = 0;
+  const oneActiveOneLifted = [
+    {
+      name: 'billingAccounts/01BA-111/budgets/cap-v',
+      budgetFilter: { projects: ['projects/111'], services: ['services/C7E2-9256-1C43'] },
+      spendCap: { inputState: 'CONFIGURED', outputState: 'CONFIGURED' }
+    },
+    {
+      name: 'billingAccounts/01BA-111/budgets/cap-g',
+      budgetFilter: { projects: ['projects/111'], services: ['services/AEFD-7695-64FA'] },
+      spendCap: { inputState: 'AWAITING_NEXT_PERIOD', outputState: 'AWAITING_NEXT_PERIOD' }
+    }
+  ];
+  const partialDelRes = await deleteSpendCaps({
+    targetProjectIds: ['proj-a'],
+    services: 'vertex-ai',
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: oneActiveOneLifted } });
+        return createMockFetchResponse({ body: {} });
+      }
+    })
+  });
+  assert.equal(partialDelRes.ok, true);
+  assert.ok(
+    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=lifted'))
+  );
+
+  gcloudCmds.length = 0;
+  const fullDelRes = await deleteSpendCaps({
+    targetProjectIds: ['proj-a'],
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: oneActiveOneLifted } });
+        return createMockFetchResponse({ body: {} });
+      }
+    })
+  });
+  assert.equal(fullDelRes.ok, true);
+  assert.ok(
+    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=off'))
+  );
+});

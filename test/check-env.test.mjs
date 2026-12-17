@@ -583,5 +583,143 @@ test('checkEnv 情境 G: 應自動找出同帳單帳戶下未納入 90% 熔斷�
     res.quotaConsoleUrls['orphan-exp-1'],
     'https://console.cloud.google.com/iam-admin/quotas?project=orphan-exp-1'
   );
-  assert.ok(res.checkWarnings.some((w) => w.includes('orphan-exp-1') && w.includes('未納入 90% 熔斷保護')));
+  assert.ok(res.checkWarnings.some((w) => w.includes('orphan-exp-1') && w.includes('尚未啟用任何雲端防護')));
+});
+
+test('checkEnv 情境 H: 應依據 GCP 專案標籤識別 Spend Cap / 脈搏 / 90% 預算防護，並區分 lifted 與 paused 非生效狀態', () => {
+  const fsImpl = createMockFs({
+    files: {
+      '/opt/homebrew/bin/gcloud': '#!/bin/sh',
+      '/Users/test/.config/gcloud': '',
+      '/Users/test/.config/gcloud/active_config': 'default',
+      '/Users/test/.config/gcloud/application_default_credentials.json': JSON.stringify({
+        quota_project_id: 'proj-spend-only'
+      })
+    }
+  });
+
+  const execSyncImpl = (cmd) => {
+    if (cmd.includes('--version')) return 'Google Cloud SDK 571.0.0\n';
+    if (cmd.includes('config get-value account')) return 'user@example.com\n';
+    if (cmd.includes('config get-value project')) return 'proj-spend-only\n';
+    if (cmd.includes('billing projects describe')) {
+      return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01TEST-9999' });
+    }
+    if (cmd.includes('billing accounts describe')) {
+      return JSON.stringify({ displayName: 'Dev Card', currencyCode: 'TWD' });
+    }
+    if (cmd.includes('billing projects list')) {
+      return JSON.stringify([
+        { projectId: 'proj-spend-only', billingEnabled: true },
+        { projectId: 'proj-pulse-only', billingEnabled: true },
+        { projectId: 'proj-lifted-only', billingEnabled: true },
+        { projectId: 'proj-paused-only', billingEnabled: true },
+        { projectId: 'proj-naked', billingEnabled: true }
+      ]);
+    }
+    if (cmd.includes('functions describe')) {
+      throw new Error('NOT_FOUND');
+    }
+    if (cmd.includes('projects list')) {
+      return JSON.stringify([
+        { projectId: 'proj-spend-only', labels: { agy_managed: 'true', agy_spend_cap: 'active' } },
+        { projectId: 'proj-pulse-only', labels: { agy_managed: 'true', agy_pulse_guard: 'active' } },
+        { projectId: 'proj-lifted-only', labels: { agy_managed: 'true', agy_spend_cap: 'lifted' } },
+        { projectId: 'proj-paused-only', labels: { agy_managed: 'true', agy_pulse_guard: 'paused' } },
+        { projectId: 'proj-naked', labels: {} }
+      ]);
+    }
+    return '';
+  };
+
+  const res = checkEnv({
+    deps: {
+      platform: 'darwin',
+      env: { PATH: '/opt/homebrew/bin:/usr/bin' },
+      homedir: '/Users/test',
+      fsImpl,
+      execSyncImpl
+    }
+  });
+
+  assert.equal(res.status, 'ready');
+  assert.equal(res.killSwitchFunctionDeployed, false);
+  // 即使未部署 90% 熔斷函式，僅設 Spend Cap 或脈搏的專案也應判定為受保護
+  assert.deepEqual(res.protectedProjects, ['proj-spend-only', 'proj-pulse-only']);
+  // lifted 與 paused 與全未設定的專案皆不具生效中防護，應歸入未保護名單
+  assert.deepEqual(res.unprotectedBillingProjects, ['proj-lifted-only', 'proj-paused-only', 'proj-naked']);
+
+  assert.equal(res.projectGuardStatus['proj-spend-only'].protected, true);
+  assert.deepEqual(res.projectGuardStatus['proj-spend-only'].activeLayers, ['spend_cap']);
+  assert.equal(res.projectGuardStatus['proj-pulse-only'].protected, true);
+  assert.deepEqual(res.projectGuardStatus['proj-pulse-only'].activeLayers, ['pulse_guard']);
+  assert.equal(res.projectGuardStatus['proj-lifted-only'].spendCap, 'lifted');
+  assert.equal(res.projectGuardStatus['proj-lifted-only'].protected, false);
+  assert.equal(res.projectGuardStatus['proj-paused-only'].pulseGuard, 'paused');
+  assert.equal(res.projectGuardStatus['proj-paused-only'].protected, false);
+
+  assert.ok(
+    res.checkWarnings.some(
+      (w) => w.includes('proj-lifted-only (Spend Cap=lifted)') && w.includes('proj-paused-only (脈搏=paused)')
+    )
+  );
+});
+
+test('checkEnv 情境 I: 若同帳單專案不在 projects list 結果內，應透過 projects describe 補查標籤', () => {
+  const fsImpl = createMockFs({
+    files: {
+      '/opt/homebrew/bin/gcloud': '#!/bin/sh',
+      '/Users/test/.config/gcloud': '',
+      '/Users/test/.config/gcloud/active_config': 'default',
+      '/Users/test/.config/gcloud/application_default_credentials.json': JSON.stringify({
+        quota_project_id: 'proj-main'
+      })
+    }
+  });
+
+  const execSyncImpl = (cmd) => {
+    if (cmd.includes('--version')) return 'Google Cloud SDK 571.0.0\n';
+    if (cmd.includes('config get-value account')) return 'user@example.com\n';
+    if (cmd.includes('config get-value project')) return 'proj-main\n';
+    if (cmd.includes('billing projects describe')) {
+      return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01TEST-9999' });
+    }
+    if (cmd.includes('billing accounts describe')) {
+      return JSON.stringify({ displayName: 'Dev Card', currencyCode: 'TWD' });
+    }
+    if (cmd.includes('billing projects list')) {
+      return JSON.stringify([
+        { projectId: 'proj-main', billingEnabled: true },
+        { projectId: 'proj-overflow', billingEnabled: true }
+      ]);
+    }
+    if (cmd.includes('functions describe')) throw new Error('NOT_FOUND');
+    if (cmd.includes('projects list')) {
+      return JSON.stringify([
+        { projectId: 'proj-main', labels: { agy_managed: 'true', agy_spend_cap: 'active' } }
+      ]);
+    }
+    if (cmd.includes('projects describe proj-overflow')) {
+      return JSON.stringify({
+        projectId: 'proj-overflow',
+        labels: { agy_managed: 'true', agy_budget_guard: 'active' }
+      });
+    }
+    return '';
+  };
+
+  const res = checkEnv({
+    deps: {
+      platform: 'darwin',
+      env: { PATH: '/opt/homebrew/bin:/usr/bin' },
+      homedir: '/Users/test',
+      fsImpl,
+      execSyncImpl
+    }
+  });
+
+  assert.equal(res.status, 'ready');
+  assert.deepEqual(res.protectedProjects, ['proj-main', 'proj-overflow']);
+  assert.deepEqual(res.unprotectedBillingProjects, []);
+  assert.deepEqual(res.projectGuardStatus['proj-overflow'].activeLayers, ['budget_guard']);
 });

@@ -834,4 +834,147 @@ test('setupKillSwitch --deploy-function-only: 無須 --amount 即可部署 Pub/S
   assert.match(deployCmd, /MONITORING_UNLINK_SCOPE=all/);
   assert.equal(commands.some((c) => c.includes('billing budgets')), false);
   assert.ok(commands.some((c) => c.includes('projects add-iam-policy-binding proj-b') && c.includes('roles/billing.projectManager')));
+  // --deploy-function-only 僅寫 agy_managed=true，不可誤寫 agy_budget_guard=active
+  assert.ok(commands.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true --quiet')));
+  assert.ok(commands.some((c) => c.includes('projects update proj-b --update-labels=agy_managed=true --quiet')));
+  assert.equal(commands.some((c) => c.includes('agy_budget_guard=active')), false);
+});
+
+test('setupKillSwitch 與 resumeProjectsBilling 專案標籤同步: 建預算寫 active、縮編移出寫 off、重啟取消寫 off 且無關專案與 dry-run 不寫標籤', () => {
+  // 1. 建立 90% 預算並從 [proj-a, proj-old] 縮減為 [proj-a] -> proj-a 寫 active，被移出的 proj-old 寫 off
+  const setupCmds = [];
+  const setupOk = setupKillSwitch({
+    targetProjectIds: ['proj-a'],
+    controlProjectId: 'proj-a',
+    budgetAmount: '300',
+    calendarPeriod: 'custom',
+    startDate: '2026-12-07',
+    deps: createReadyGcloudDeps((cmd) => {
+      setupCmds.push(cmd);
+      if (cmd.includes('billing projects describe proj-a')) {
+        return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
+      }
+      if (cmd.includes('billing accounts describe 01BA-111')) return JSON.stringify({ currencyCode: 'TWD' });
+      if (cmd.includes('projects describe proj-a')) return '111\n';
+      if (cmd.includes('billing budgets list')) {
+        return JSON.stringify([
+          {
+            name: 'billingAccounts/01BA-111/budgets/b-1',
+            budgetFilter: { projects: ['projects/111', 'projects/999'] },
+            notificationsRule: { pubsubTopic: 'projects/proj-a/topics/billing-kill-switch' }
+          }
+        ]);
+      }
+      if (cmd.includes('functions describe')) {
+        if (setupCmds.some((c) => c.includes('functions deploy'))) {
+          return 'sa-kill@ctrl.iam.gserviceaccount.com\n';
+        }
+        return JSON.stringify({
+          state: 'ACTIVE',
+          serviceConfig: {
+            serviceAccountEmail: 'sa-kill@ctrl.iam.gserviceaccount.com',
+            environmentVariables: {
+              TARGET_PROJECT_IDS: 'proj-a+proj-old',
+              CONTROL_PROJECT_ID: 'proj-a',
+              SOURCE_HASH: 'hash12345678'
+            }
+          }
+        });
+      }
+      return '';
+    })
+  });
+  assert.equal(setupOk, true);
+  assert.ok(
+    setupCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_budget_guard=active,agy_managed=true'))
+  );
+  assert.ok(
+    setupCmds.some((c) => c.includes('projects update proj-old --update-labels=agy_budget_guard=off,agy_managed=true'))
+  );
+
+  // 2. resumeProjectsBilling 取消 proj-a 90% 預算 -> proj-a 寫 off，剩餘仍受保護的 proj-b 不寫 off
+  const resumeCmds = [];
+  const resumeOk = resumeProjectsBilling({
+    controlProjectId: 'ctrl-proj',
+    targetProjectIds: ['proj-a'],
+    billingAccountId: '01BA-111',
+    deps: createReadyGcloudDeps((cmd) => {
+      resumeCmds.push(cmd);
+      if (cmd.includes('billing projects describe proj-a')) {
+        return JSON.stringify({ billingEnabled: false, billingAccountName: '' });
+      }
+      if (cmd.includes('billing projects describe ctrl-proj')) {
+        return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
+      }
+      if (cmd.includes('functions describe')) {
+        return JSON.stringify({
+          state: 'ACTIVE',
+          serviceConfig: {
+            serviceAccountEmail: 'sa-kill@ctrl.iam.gserviceaccount.com',
+            environmentVariables: { TARGET_PROJECT_IDS: 'proj-a+proj-b', CONTROL_PROJECT_ID: 'ctrl-proj' }
+          }
+        });
+      }
+      if (cmd.includes('billing budgets list')) {
+        return JSON.stringify([
+          {
+            name: 'billingAccounts/01BA-111/budgets/b-1',
+            amount: { specifiedAmount: { units: '300', currencyCode: 'TWD' } },
+            budgetFilter: { projects: ['projects/111', 'projects/222'], calendarPeriod: 'MONTH' },
+            notificationsRule: { pubsubTopic: 'projects/ctrl-proj/topics/billing-kill-switch' }
+          }
+        ]);
+      }
+      if (cmd.includes('projects describe proj-a')) return '111\n';
+      return '';
+    })
+  });
+  assert.equal(resumeOk, true);
+  assert.ok(
+    resumeCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_budget_guard=off,agy_managed=true'))
+  );
+  assert.equal(resumeCmds.some((c) => c.includes('projects update proj-b')), false);
+
+  // 3. 無關專案重啟帳單（原不在預算與函式保護內）不應寫入標籤
+  const unrelatedCmds = [];
+  const unrelatedOk = resumeProjectsBilling({
+    controlProjectId: 'ctrl-proj',
+    targetProjectIds: ['proj-unrelated'],
+    billingAccountId: '01BA-111',
+    deps: createReadyGcloudDeps((cmd) => {
+      unrelatedCmds.push(cmd);
+      if (cmd.includes('billing projects describe ctrl-proj')) {
+        return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
+      }
+      if (cmd.includes('billing projects describe proj-unrelated')) {
+        return JSON.stringify({ billingEnabled: false, billingAccountName: '' });
+      }
+      if (cmd.includes('functions describe')) throw new Error('NOT_FOUND');
+      if (cmd.includes('billing budgets list')) return '[]';
+      return '';
+    })
+  });
+  assert.equal(unrelatedOk, true);
+  assert.equal(unrelatedCmds.some((c) => c.includes('projects update')), false);
+
+  // 4. dryRunTest 不得修改專案標籤
+  const dryCmds = [];
+  const dryOk = setupKillSwitch({
+    controlProjectId: 'ctrl-proj',
+    dryRunTest: true,
+    deps: createReadyGcloudDeps((cmd) => {
+      dryCmds.push(cmd);
+      if (cmd.includes('functions describe')) {
+        return JSON.stringify({
+          state: 'ACTIVE',
+          serviceConfig: {
+            environmentVariables: { TARGET_PROJECT_IDS: 'proj-a', SOURCE_HASH: 'hash12345678' }
+          }
+        });
+      }
+      return '';
+    })
+  });
+  assert.equal(dryOk, true);
+  assert.equal(dryCmds.some((c) => c.includes('projects update')), false);
 });

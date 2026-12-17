@@ -336,3 +336,129 @@ test('listMonitoringGuards, setMonitoringGuardsEnabled 與 deleteMonitoringGuard
   assert.equal(deleteCalls.length, 1);
   assert.match(deleteCalls[0].url, /managed-pulse$/);
 });
+
+test('monitoring-guard 專案標籤同步: setup 寫 active、disable 寫 paused、enable 寫 active、delete 寫 off 且標籤失敗不阻斷主流程', async () => {
+  const events = [];
+  const execSyncImpl = (cmd) => {
+    events.push(cmd);
+    if (cmd.includes('auth print-access-token')) return 'mock-token\n';
+    if (cmd.includes('functions describe')) {
+      return JSON.stringify({
+        state: 'ACTIVE',
+        serviceConfig: {
+          environmentVariables: { TARGET_PROJECT_IDS: 'proj-a', SOURCE_HASH: 'hash12345678' }
+        }
+      });
+    }
+    if (cmd.includes('projects describe proj-a')) return '111111\n';
+    return '';
+  };
+
+  const managedPolicies = [
+    {
+      name: 'projects/proj-a/alertPolicies/managed-pulse',
+      displayName: 'Antigravity Pulse Kill-Switch (proj-a)',
+      enabled: true,
+      userLabels: { ...MANAGED_USER_LABELS }
+    }
+  ];
+
+  // 1. setup 成功應在建立警報後同步 agy_pulse_guard=active
+  const setupRes = await setupMonitoringGuard({
+    targetProjectIds: ['proj-a'],
+    controlProjectId: 'proj-a',
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (url.includes('/notificationChannels') && init.method === 'GET') {
+          return createMockFetchResponse({ body: { notificationChannels: [] } });
+        }
+        if (url.includes('/notificationChannels') && init.method === 'POST') {
+          return createMockFetchResponse({ body: { name: 'projects/proj-a/notificationChannels/ch-1' } });
+        }
+        if (url.includes('/alertPolicies') && init.method === 'GET') {
+          return createMockFetchResponse({ body: { alertPolicies: [] } });
+        }
+        return createMockFetchResponse({ body: { name: 'projects/proj-a/alertPolicies/managed-pulse' } });
+      }
+    })
+  });
+  assert.equal(setupRes.ok, true);
+  assert.equal(setupRes.results[0].labelSync.ok, true);
+  assert.ok(
+    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=active'))
+  );
+
+  // 2. disable -> paused；enable -> active；delete -> off
+  events.length = 0;
+  const disableRes = await setMonitoringGuardsEnabled({
+    targetProjectIds: ['proj-a'],
+    enabled: false,
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) =>
+        init.method === 'GET'
+          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
+          : createMockFetchResponse({ body: {} })
+    })
+  });
+  assert.equal(disableRes.ok, true);
+  assert.ok(
+    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=paused'))
+  );
+
+  events.length = 0;
+  const enableRes = await setMonitoringGuardsEnabled({
+    targetProjectIds: ['proj-a'],
+    enabled: true,
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) =>
+        init.method === 'GET'
+          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
+          : createMockFetchResponse({ body: {} })
+    })
+  });
+  assert.equal(enableRes.ok, true);
+  assert.ok(
+    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=active'))
+  );
+
+  events.length = 0;
+  const deleteRes = await deleteMonitoringGuards({
+    targetProjectIds: ['proj-a'],
+    deps: createReadyDeps({
+      execSyncImpl,
+      fetchImpl: async (url, init) =>
+        init.method === 'GET'
+          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
+          : createMockFetchResponse({ body: {} })
+    })
+  });
+  assert.equal(deleteRes.ok, true);
+  assert.ok(
+    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=off'))
+  );
+
+  // 3. projects update 失敗時不應阻斷主流程
+  const permDeniedRes = await deleteMonitoringGuards({
+    targetProjectIds: ['proj-a'],
+    deps: createReadyDeps({
+      execSyncImpl: (cmd) => {
+        if (cmd.includes('auth print-access-token')) return 'mock-token\n';
+        if (cmd.includes('projects update')) {
+          const err = new Error('PERMISSION_DENIED');
+          err.stderr = Buffer.from('ERROR: PERMISSION_DENIED');
+          throw err;
+        }
+        return '';
+      },
+      fetchImpl: async (url, init) =>
+        init.method === 'GET'
+          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
+          : createMockFetchResponse({ body: {} })
+    })
+  });
+  assert.equal(permDeniedRes.ok, true);
+  assert.equal(permDeniedRes.labelSyncs[0].ok, false);
+});
