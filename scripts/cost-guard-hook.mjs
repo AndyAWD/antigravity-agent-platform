@@ -9,6 +9,7 @@ import {
   HIGH_COST_AI_API_PATTERNS,
   MANAGED_EVAL_METRICS,
   MANAGED_METRIC_SET,
+  extractEvalConfigSafeguardRisks,
   inspectCodeRiskFindings
 } from './cost-guard-policy.mjs';
 
@@ -384,6 +385,9 @@ export function analyzeCommandSegment(segment) {
     const tracePaths = extractFlagValues(effectiveArgs, ['--traces', '--trace', '-t']);
     const configPaths = extractFlagValues(effectiveArgs, ['--config', '-c']);
     const rawMetricFlags = extractFlagValues(effectiveArgs, ['--metrics', '--metric', '-m']);
+    const qpsValues = extractFlagValues(effectiveArgs, ['--qps', '--max-qps']);
+    const concurrencyValues = extractFlagValues(effectiveArgs, ['--concurrency', '--max-workers', '--parallelism']);
+    const retryValues = extractFlagValues(effectiveArgs, ['--max-retries', '--retries']);
     const cliMetrics = [];
     for (const raw of rawMetricFlags) {
       for (const item of raw.split(',')) {
@@ -401,6 +405,9 @@ export function analyzeCommandSegment(segment) {
       tracePaths,
       configPaths,
       cliMetrics,
+      qpsValues,
+      concurrencyValues,
+      retryValues,
       bypassRequested
     };
   }
@@ -567,13 +574,17 @@ export function inspectConfigWriteRisks(targetPath, writtenText) {
     .filter((line) => line.trim());
   const cleanedText = nonCommentLines.join('\n');
 
-  // 1. eval_config.yaml：啟用雲端黑盒託管裁判
+  // 1. eval_config.yaml：啟用雲端黑盒託管裁判、過高重試次數或過高 QPS／併發
   if (/^eval[_-]?config\.ya?ml$/i.test(base)) {
     const managedMetrics = extractManagedMetricsFromYaml(writtenText);
     if (managedMetrics.length > 0) {
       risks.push(
         `評估設定檔（${path.basename(targetPath)}）啟用了 Vertex AI 託管裁判指標：${managedMetrics.join(', ')}（會在雲端拆句反覆重讀完整工具輸出上下文）`
       );
+    }
+    const safeguardRisks = extractEvalConfigSafeguardRisks(writtenText);
+    for (const item of safeguardRisks) {
+      risks.push(`評估設定檔（${path.basename(targetPath)}）：${item.message}`);
     }
     return risks;
   }
@@ -821,7 +832,11 @@ export function countRecentHttp429Hits(transcriptPath, thresholds = DEFAULT_THRE
       };
       extractToolOutputs(entry, false);
 
-      const inspectText = chunks.join('\n');
+      const inspectText = chunks
+        .join('\n')
+        .split(/\r?\n/)
+        .filter((l) => !/^\s*(?:✔|✓|ok\s+\d+\s+-)\s/.test(l))
+        .join('\n');
       if (!inspectText) {
         continue;
       }
@@ -859,14 +874,15 @@ export function resolveEvalConfigManagedMetrics(configPaths, cwd, fsImpl = fs) {
         const content = fsImpl.readFileSync(filePath, 'utf8');
         return {
           configPath: filePath,
-          managedMetrics: extractManagedMetricsFromYaml(content)
+          managedMetrics: extractManagedMetricsFromYaml(content),
+          safeguardRisks: extractEvalConfigSafeguardRisks(content)
         };
       } catch {
-        return { configPath: filePath, managedMetrics: [] };
+        return { configPath: filePath, managedMetrics: [], safeguardRisks: [] };
       }
     }
   }
-  return { configPath: '', managedMetrics: [] };
+  return { configPath: '', managedMetrics: [], safeguardRisks: [] };
 }
 
 function collectWrittenTextFromArgs(args) {
@@ -1062,16 +1078,53 @@ export function evaluatePreToolUse(payload, options = {}) {
       }
 
       const cliManaged = finding.cliMetrics.filter((m) => MANAGED_METRIC_SET.has(m));
-      let activeManaged = cliManaged;
-      if (finding.cliMetrics.length === 0) {
-        const cfg = resolveEvalConfigManagedMetrics(finding.configPaths, cwd, fsImpl);
-        activeManaged = cfg.managedMetrics;
-      }
+      const cfg = resolveEvalConfigManagedMetrics(finding.configPaths, cwd, fsImpl);
+      const activeManaged = finding.cliMetrics.length > 0 ? cliManaged : cfg.managedMetrics;
 
       if (activeManaged.length > 0) {
         askReasons.push(
           `即將執行 Vertex AI 託管評估指標（${activeManaged.join(', ')}），會在雲端拆句反覆重讀工具輸出並由託管模型計費；請確認單筆輸入已瘦身並使用低併發（如 --qps 0.2）。`
         );
+      }
+
+      // 檢查 CLI 或 eval_config.yaml 是否設定過高 QPS、併發數或重試上限
+      const qpsVals = finding.qpsValues || [];
+      const concVals = finding.concurrencyValues || [];
+      const retryVals = finding.retryValues || [];
+      const cliHasQps = qpsVals.length > 0;
+      const cliHasConc = concVals.length > 0;
+      const cliHasRetries = retryVals.length > 0;
+
+      if (cliHasQps) {
+        const qpsNum = Number(qpsVals[qpsVals.length - 1]);
+        if (Number.isFinite(qpsNum) && qpsNum > thresholds.maxEvalQps) {
+          askReasons.push(
+            `評估指令設定 --qps ${qpsNum}（超過建議上限 ${thresholds.maxEvalQps}），短時間易觸發 429 與帳單暴衝；請調降 QPS 或人工確認。`
+          );
+        }
+      }
+      if (cliHasConc) {
+        const concNum = Number(concVals[concVals.length - 1]);
+        if (Number.isFinite(concNum) && concNum > thresholds.maxEvalConcurrency) {
+          askReasons.push(
+            `評估指令設定併發數 ${concNum}（超過建議上限 ${thresholds.maxEvalConcurrency}），可能瞬間消耗大量詞元；請調低併發或人工確認。`
+          );
+        }
+      }
+      if (cliHasRetries) {
+        const retryNum = Number(retryVals[retryVals.length - 1]);
+        if (Number.isFinite(retryNum) && retryNum > thresholds.maxRetryAttempts) {
+          askReasons.push(
+            `評估指令設定重試上限 ${retryNum} 次（超過建議上限 ${thresholds.maxRetryAttempts} 次），異常或限流時易放大費用；請調低重試次數或人工確認。`
+          );
+        }
+      }
+
+      for (const risk of cfg.safeguardRisks || []) {
+        if (risk.id === 'eval_config_high_qps' && cliHasQps) continue;
+        if (risk.id === 'eval_config_high_concurrency' && cliHasConc) continue;
+        if (risk.id === 'eval_config_excessive_retries' && cliHasRetries) continue;
+        askReasons.push(risk.message);
       }
     }
   }

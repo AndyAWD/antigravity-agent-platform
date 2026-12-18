@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import {
   CODE_EXTENSIONS,
   COST_GUARD_THRESHOLDS,
+  extractEvalConfigSafeguardRisks,
   inspectCodeRiskFindings
 } from './cost-guard-policy.mjs';
 import {
@@ -181,6 +182,18 @@ export function auditProject(targetDir, options = {}) {
             recommendation: '日常回歸建議改用 0 詞元確定性規則與輕量指定裁判；託管指標僅於重大發版前手動單項加上 --qps 0.2 執行。'
           });
         }
+        const evalSafeguardRisks = extractEvalConfigSafeguardRisks(content, thresholds);
+        for (const risk of evalSafeguardRisks) {
+          findings.push({
+            id: risk.id,
+            severity: 'medium',
+            category: 'unsafe_retry_or_concurrency',
+            file: relPath,
+            line: risk.line || 1,
+            message: risk.message,
+            recommendation: `評估設定建議限制重試上限 <= ${thresholds.maxRetryAttempts} 次、QPS <= ${thresholds.maxEvalQps}、併發度 <= ${thresholds.maxEvalConcurrency}，並排除不可重試錯誤。`
+          });
+        }
       } else {
         const configRisks = inspectConfigWriteRisks(filePath, content);
         for (const risk of configRisks) {
@@ -241,8 +254,10 @@ export function auditProject(targetDir, options = {}) {
     },
     findings,
     cloudChecklist: [
-      '執行 node skills/setup-guard/scripts/check-env.mjs 檢查同帳單帳戶是否有未受 90% 熔斷保護之裸奔專案（unprotectedBillingProjects）',
-      '至 GCP Console「IAM 與管理 > 配額與系統限制」調降 Vertex AI API 每分鐘配額上限（防短時間瞬時暴衝）',
+      '執行 node skills/setup-guard/scripts/check-env.mjs 檢查同帳單帳戶是否有未受防護（Spend Cap／脈搏斷電／90% 預算）之裸奔專案（unprotectedBillingProjects），並取得配額與異常偵測直達連結',
+      '至 GCP Console「IAM 與管理 > 配額與系統限制」（篩選 aiplatform.googleapis.com）調降 Vertex AI API 每分鐘請求數（RPM）與每分鐘詞元數（TPM）配額上限',
+      '至 GCP Console「帳單 > 費用管理 > 異常狀況（Anomalies）」檢視儀表板並確認電子郵件／Pub/Sub 異常警報通知已啟用（含 Vertex AI / Gemini API 早期異常訊號）',
+      '評估管線與模型呼叫應強制執行最大酬載大小檢查、嚴格重試上限（<= 3 次＋有上限指數退避），並避免對 400／403／BILLING_DISABLED／硬配額上限等不可重試限制重試',
       '解除暫時不使用或已結束實驗之 GCP 專案帳單關聯（gcloud billing projects unlink <PROJECT_ID>）',
       '切勿依賴預付卡／虛擬卡或故意扣款失敗止損（GCP 不支援預付／虛擬卡，扣款失敗後已產生之費用仍屬未清償欠款）'
     ]

@@ -13,6 +13,9 @@ export const COST_GUARD_THRESHOLDS = Object.freeze({
   transcriptTailBytes: 256 * 1024,
   transcriptRecentLines: 20,
   recommendedCloudRunMaxInstances: 5,
+  maxRetryAttempts: 3, // strict retry cap for eval / LLM pipelines
+  maxEvalQps: 1, // conservative QPS ceiling for eval runs
+  maxEvalConcurrency: 4, // conservative concurrency ceiling for eval runs
   sessionAuditMaxFiles: 2000,
   sessionAuditMaxDurationMs: 400,
   sessionAuditMaxFindingsInNotice: 8
@@ -110,6 +113,19 @@ export const LIVE_LLM_SDK_REGEX =
 export const TEST_MOCK_OR_GATE_REGEX =
   /\b(?:mock|Mock|MagicMock|AsyncMock|monkeypatch|patch|stub|fake|skipif|pytest\.mark\.skip|RUN_LIVE|LIVE_TEST|INTEGRATION_TEST)\b/i;
 export const COST_GUARD_INTERNAL_FILE_REGEX = /(?:^|\/)scripts\/cost-(?:guard-policy|guard-hook|audit)\.mjs$/i;
+export const RETRY_CONTEXT_REGEX =
+  /\b(?:genai|vertexai|aiplatform|generate_content|EvaluateInstances|EvalTask|agents_cli|tenacity|backoff|retry|retries|max_retries|maxRetries|num_retries|retry_attempts|status_forcelist|urllib3|httpx|requests|aiohttp|fetch|axios|gemini|llm)\b/i;
+export const RETRY_BOUND_GUARD_REGEX =
+  /\b(?:max_retries|maxRetries|max_attempts|maxAttempts|max_turns|maxTurns|MAX_RETRIES|MAX_ATTEMPTS|MAX_ITERATIONS|max_iterations|stop_after_attempt|stop_after_delay)\b/i;
+export const BACKOFF_GUARD_REGEX =
+  /\b(?:wait_exponential|wait_random_exponential|exponential_backoff|backoff|max_delay|max_wait|maxDelay|maxWait)\b/i;
+export const NON_RETRIABLE_STATUS_RETRY_REGEX =
+  /\b(?:status_forcelist|retry(?:able)?_?(?:status(?:es)?|codes?)|retry_on)\s*[:=]\s*[\[\(\{][^\]\)\}]*\b(400|401|403)\b/i;
+export const NON_RETRIABLE_EXCEPTION_RETRY_REGEX =
+  /\b(?:retry_if_exception_type|retry_on_exception|retry_exceptions|retryable_exceptions)\s*(?:\(|[:=])\s*[^;\n\)]{0,160}\b(InvalidArgument|PermissionDenied|FailedPrecondition|Unauthenticated|BillingDisabled|BILLING_DISABLED)\b/;
+export const EXCESSIVE_RETRY_PARAM_REGEX =
+  /\b(max_retries|maxRetries|num_retries|retry_attempts|max_attempts|maxAttempts)\s*[:=]\s*(\d+)\b/g;
+export const UNBOUNDED_WHILE_TRUE_REGEX = /\bwhile\s*(?:\(\s*true\s*\)|True\s*:)/;
 
 export function findLineNumber(text, matchIndex) {
   if (matchIndex < 0) {
@@ -216,12 +232,183 @@ export function inspectCodeRiskFindings(relPath, rawCode, options = {}) {
         file: normalizedPath,
         line: findLineNumber(activeCode, liveSdkMatch.index || 0),
         message: `測試檔出現真實模型呼叫特徵（${liveSdkMatch[0]}），且未偵測到 mock 或環境變數開關`,
-        recommendation: '日常單元測試應改用 mock 或加上環境變數閘門（如 RUN_LIVE_LLM=1），避免每次跑 pytest / npm test 產生雲端帳單。'
+        recommendation: '日常單元測試應改用 mock 或加上環境變數開關（如 RUN_LIVE_LLM=1），避免每次跑 pytest / npm test 產生雲端帳單。'
+      });
+    }
+  }
+
+  // 4) 應用程式與評估管線重試護欄（無上限重試迴圈、過高重試次數、重試不可重試限制）
+  if (!isTestFile && !isCostGuardInternal) {
+    // 4a) 明確將不可重試狀態碼（400/401/403）或不可重試例外納入重試白名單
+    const nonRetriableStatusMatch = activeCode.match(NON_RETRIABLE_STATUS_RETRY_REGEX);
+    if (nonRetriableStatusMatch) {
+      findings.push({
+        id: 'retry_on_non_retriable_limit',
+        severity: 'high',
+        category: 'unsafe_retry_policy',
+        file: normalizedPath,
+        line: findLineNumber(activeCode, nonRetriableStatusMatch.index || 0),
+        message: `重試設定包含不可重試 HTTP 狀態碼 ${nonRetriableStatusMatch[1]}（${nonRetriableStatusMatch[0].slice(0, 60)}）`,
+        recommendation: '請移除 400 / 401 / 403 等不可重試限制（如酬載過大、權限或帳單停用／Spend Cap），避免無效重試引發額外費用。'
+      });
+    }
+
+    const nonRetriableExcMatch = activeCode.match(NON_RETRIABLE_EXCEPTION_RETRY_REGEX);
+    if (nonRetriableExcMatch) {
+      findings.push({
+        id: 'retry_on_non_retriable_limit',
+        severity: 'high',
+        category: 'unsafe_retry_policy',
+        file: normalizedPath,
+        line: findLineNumber(activeCode, nonRetriableExcMatch.index || 0),
+        message: `重試條件包含不可重試例外類型 ${nonRetriableExcMatch[1]}（${nonRetriableExcMatch[0].slice(0, 60)}）`,
+        recommendation: '切勿對 InvalidArgument、PermissionDenied、FailedPrecondition 或 BILLING_DISABLED 進行重試，應直接 fail-fast。'
+      });
+    }
+
+    // 4b) Python tenacity @retry 缺少 stop 上限或次數過高，或對 429/ResourceExhausted 重試卻缺指數退避上限
+    if (ext === '.py') {
+      const retryDecRegex = /@retry(?:\s*\(([\s\S]{0,400}?)\))?(?=\s*\n)/g;
+      let retryMatch;
+      while ((retryMatch = retryDecRegex.exec(activeCode)) !== null) {
+        const decoratorArgs = retryMatch[1] || '';
+        const hasStop = /\bstop\s*=|\bstop_after_attempt\b|\bstop_after_delay\b/.test(decoratorArgs);
+        if (!hasStop) {
+          findings.push({
+            id: 'unbounded_retry_loop',
+            severity: 'high',
+            category: 'unsafe_retry_policy',
+            file: normalizedPath,
+            line: findLineNumber(activeCode, retryMatch.index),
+            message: '@retry 裝飾器未設定停止條件（stop=stop_after_attempt(...)），可能形成無上限重試迴圈',
+            recommendation: `請補上嚴格重試上限（如 stop=stop_after_attempt(${thresholds.maxRetryAttempts})）與有上限指數退避（wait_exponential(min=1, max=30)）。`
+          });
+        } else {
+          const attemptMatch = decoratorArgs.match(/\bstop_after_attempt\s*\(\s*(\d+)\s*\)/);
+          if (attemptMatch && Number(attemptMatch[1]) > thresholds.maxRetryAttempts) {
+            findings.push({
+              id: 'excessive_retry_cap',
+              severity: 'medium',
+              category: 'unsafe_retry_policy',
+              file: normalizedPath,
+              line: findLineNumber(activeCode, retryMatch.index),
+              message: `@retry 設定重試次數上限為 ${attemptMatch[1]} 次（超過建議上限 ${thresholds.maxRetryAttempts} 次）`,
+              recommendation: `評估與模型呼叫建議將重試次數限制在 <= ${thresholds.maxRetryAttempts} 次，並搭配有上限指數退避。`
+            });
+          }
+          if (
+            /\b(?:429|ResourceExhausted|TooManyRequests)\b/i.test(decoratorArgs) &&
+            !BACKOFF_GUARD_REGEX.test(decoratorArgs)
+          ) {
+            findings.push({
+              id: 'unbounded_retry_backoff',
+              severity: 'medium',
+              category: 'unsafe_retry_policy',
+              file: normalizedPath,
+              line: findLineNumber(activeCode, retryMatch.index),
+              message: '@retry 針對限流／429 進行重試但未偵測到有上限的指數退避（wait_exponential）',
+              recommendation: '請補上 wait_exponential(min=1, max=30) 等有上限退避，並確認遇到配額硬上限時直接中止而非持續重試。'
+            });
+          }
+        }
+      }
+    }
+
+    // 4c) LLM / Eval / API 語境下設定過高重試次數（max_retries > 3 等）
+    if (RETRY_CONTEXT_REGEX.test(combinedActive)) {
+      EXCESSIVE_RETRY_PARAM_REGEX.lastIndex = 0;
+      let paramMatch;
+      while ((paramMatch = EXCESSIVE_RETRY_PARAM_REGEX.exec(activeCode)) !== null) {
+        const count = Number(paramMatch[2]);
+        if (Number.isFinite(count) && count > thresholds.maxRetryAttempts) {
+          findings.push({
+            id: 'excessive_retry_cap',
+            severity: 'medium',
+            category: 'unsafe_retry_policy',
+            file: normalizedPath,
+            line: findLineNumber(activeCode, paramMatch.index),
+            message: `重試參數 ${paramMatch[1]}=${count} 超過安全上限 ${thresholds.maxRetryAttempts} 次`,
+            recommendation: `請將重試次數上限收斂至 <= ${thresholds.maxRetryAttempts} 次、加入有上限指數退避（bounded exponential backoff），並排除不可重試限制。`
+          });
+        }
+      }
+    }
+
+    // 4d) 無上限 while True / while (true) 搭配真實模型或評估 API 呼叫，且整檔無重試／迭代上限護欄
+    const whileTrueMatch = activeCode.match(UNBOUNDED_WHILE_TRUE_REGEX);
+    const hasLlmOrEvalCall =
+      LIVE_LLM_SDK_REGEX.test(combinedActive) ||
+      HIGH_COST_AI_API_PATTERNS[0].pattern.test(combinedActive);
+    if (whileTrueMatch && hasLlmOrEvalCall && !RETRY_BOUND_GUARD_REGEX.test(combinedActive)) {
+      findings.push({
+        id: 'unbounded_retry_loop',
+        severity: 'high',
+        category: 'unsafe_retry_policy',
+        file: normalizedPath,
+        line: findLineNumber(activeCode, whileTrueMatch.index || 0),
+        message: '偵測到無上限 while True 迴圈搭配 LLM／Vertex AI 評估呼叫，且未見最大重試或迭代次數上限常數',
+        recommendation: `請改用明確次數上限（<= ${thresholds.maxRetryAttempts} 次重試或明確 max_turns）與有上限指數退避，避免異常時無限燒詞元。`
       });
     }
   }
 
   return findings;
+}
+
+/**
+ * 檢查 eval_config.yaml 中過高的重試次數、QPS 或併發設定（不含註解行）
+ */
+export function extractEvalConfigSafeguardRisks(yamlContent, thresholds = COST_GUARD_THRESHOLDS) {
+  const risks = [];
+  if (!yamlContent || typeof yamlContent !== 'string') {
+    return risks;
+  }
+
+  const lines = yamlContent.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const cleaned = lines[i].replace(/#.*$/, '').trim();
+    if (!cleaned) continue;
+
+    const retryMatch = cleaned.match(/^(?:max_retries|maxRetries|retries|retry_attempts)\s*:\s*['"]?(\d+(?:\.\d+)?)['"]?$/i);
+    if (retryMatch) {
+      const val = Number(retryMatch[1]);
+      if (Number.isFinite(val) && val > thresholds.maxRetryAttempts) {
+        risks.push({
+          id: 'eval_config_excessive_retries',
+          line: i + 1,
+          message: `評估設定檔將重試上限設為 ${val}（超過建議上限 ${thresholds.maxRetryAttempts} 次，異常時易放大帳單）`
+        });
+      }
+      continue;
+    }
+
+    const qpsMatch = cleaned.match(/^(?:qps|max_qps|requests_per_second)\s*:\s*['"]?(\d+(?:\.\d+)?)['"]?$/i);
+    if (qpsMatch) {
+      const val = Number(qpsMatch[1]);
+      if (Number.isFinite(val) && val > thresholds.maxEvalQps) {
+        risks.push({
+          id: 'eval_config_high_qps',
+          line: i + 1,
+          message: `評估設定檔將 QPS 設為 ${val}（超過建議上限 ${thresholds.maxEvalQps}，短時間易觸發 429 與帳單暴衝）`
+        });
+      }
+      continue;
+    }
+
+    const concMatch = cleaned.match(/^(?:concurrency|max_concurrency|max_workers|parallelism)\s*:\s*['"]?(\d+(?:\.\d+)?)['"]?$/i);
+    if (concMatch) {
+      const val = Number(concMatch[1]);
+      if (Number.isFinite(val) && val > thresholds.maxEvalConcurrency) {
+        risks.push({
+          id: 'eval_config_high_concurrency',
+          line: i + 1,
+          message: `評估設定檔將併發度設為 ${val}（超過建議上限 ${thresholds.maxEvalConcurrency}，容易瞬時消耗大量詞元）`
+        });
+      }
+    }
+  }
+
+  return risks;
 }
 
 /**
@@ -232,6 +419,17 @@ export function buildVertexQuotaConsoleUrl(projectId) {
     return 'https://console.cloud.google.com/iam-admin/quotas';
   }
   return `https://console.cloud.google.com/iam-admin/quotas?project=${encodeURIComponent(projectId.trim())}`;
+}
+
+/**
+ * 產生 Google Cloud Console Cloud Billing 費用異常偵測（Anomalies）儀表板直達連結
+ */
+export function buildBillingAnomaliesConsoleUrl(billingAccountId) {
+  if (!billingAccountId || typeof billingAccountId !== 'string' || !billingAccountId.trim()) {
+    return 'https://console.cloud.google.com/billing/anomalies';
+  }
+  const cleanId = billingAccountId.trim().replace(/^billingAccounts\//, '');
+  return `https://console.cloud.google.com/billing/${encodeURIComponent(cleanId)}/anomalies`;
 }
 
 /**

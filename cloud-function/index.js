@@ -185,7 +185,30 @@ export function evaluateKillSwitchTrigger(
     };
   }
 
-  // 2. Cloud Billing Budget Pub/Sub 警示（支援多專案共用抵免額池）
+  // 2. Cloud Billing Cost Anomaly Detection Pub/Sub 通知（早期費用異常預警，預設僅記錄不誤拔帳單）
+  if (typeof data.anomalyName === 'string' && data.anomalyName.trim().length > 0) {
+    const resourceName = data.resourceDisplayName || data.resourceName || 'unknown-resource';
+    const parts = [];
+    if (data.actualSpendAmount !== undefined && data.actualSpendAmount !== null) {
+      parts.push(`actual=${data.actualSpendAmount}`);
+    }
+    if (data.deviationAmount !== undefined && data.deviationAmount !== null) {
+      parts.push(`deviation=${data.deviationAmount}`);
+    }
+    if (data.deviationPercentage !== undefined && data.deviationPercentage !== null) {
+      parts.push(`deviationPct=${data.deviationPercentage}%`);
+    }
+    const summary = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+    return {
+      shouldUnlink: false,
+      source: 'billing_anomaly',
+      reason: 'anomaly_notification_info_only',
+      targets: [],
+      detail: `Cost Anomaly notification "${data.anomalyName}" for ${resourceName}${summary} received; logged without unlinking billing.`
+    };
+  }
+
+  // 3. Cloud Billing Budget Pub/Sub 警示（支援多專案共用抵免額池）
   const costAmount = toFiniteNumber(data.costAmount, 0);
   const budgetAmount = toFiniteNumber(data.budgetAmount, 0);
   const alertThresholdExceeded = toFiniteNumber(data.alertThresholdExceeded, 0);

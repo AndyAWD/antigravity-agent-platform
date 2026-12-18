@@ -978,3 +978,43 @@ test('setupKillSwitch 與 resumeProjectsBilling 專案標籤同步: 建預算寫
   assert.equal(dryOk, true);
   assert.equal(dryCmds.some((c) => c.includes('projects update')), false);
 });
+
+test('createStopBillingHandler & evaluateKillSwitchTrigger: 收到 Cloud Billing Cost Anomaly 通知時應明確辨識為 billing_anomaly 且不誤拔帳單', async () => {
+  const anomalyPayload = {
+    anomalyName: 'billingAccounts/0154ED-964B54-8D7CF0/anomalies/abc123',
+    billingAccountName: 'billingAccounts/0154ED-964B54-8D7CF0',
+    resourceName: '//cloudresourcemanager.googleapis.com/projects/proj-a',
+    resourceDisplayName: 'proj-a',
+    detectionDate: '2026-12-18',
+    scope: 'PROJECT',
+    actualSpendAmount: 2775,
+    deviationAmount: 2600,
+    deviationPercentage: 1485.7
+  };
+
+  const decision = evaluateKillSwitchTrigger(anomalyPayload, {
+    targetProjectIds: ['proj-a'],
+    controlProjectId: 'proj-a'
+  });
+  assert.equal(decision.shouldUnlink, false);
+  assert.equal(decision.source, 'billing_anomaly');
+  assert.equal(decision.reason, 'anomaly_notification_info_only');
+  assert.deepEqual(decision.targets, []);
+
+  let billingCalls = 0;
+  const mockClient = {
+    async getProjectBillingInfo() {
+      billingCalls += 1;
+      return [{ billingEnabled: true }];
+    },
+    async updateProjectBillingInfo() {
+      billingCalls += 1;
+    }
+  };
+  const handler = createStopBillingHandler({
+    billingClient: mockClient,
+    env: { TARGET_PROJECT_IDS: 'proj-a', CONTROL_PROJECT_ID: 'proj-a' }
+  });
+  await handler(encodePubSubEvent(anomalyPayload));
+  assert.equal(billingCalls, 0);
+});

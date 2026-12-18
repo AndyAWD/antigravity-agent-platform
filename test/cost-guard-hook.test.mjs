@@ -280,6 +280,12 @@ test('近期命令輸出連續出現 >= 3 次 HTTP 429 / RESOURCE_EXHAUSTED 時�
         type: 'GENERIC',
         created_at: staleIso,
         content: 'Command exited with code 1.\nCommand output:\nHTTP 429\nHTTP 429\nHTTP 429\nRESOURCE_EXHAUSTED'
+      }),
+      JSON.stringify({
+        type: 'GENERIC',
+        created_at: recentIso,
+        content:
+          'Command exited with code 0.\nCommand output:\n✔ 測試名稱含 HTTP 429 與 RESOURCE_EXHAUSTED 不應誤觸斷路器 (1.2ms)\n✔ HTTP 429 測試 2 (0.8ms)'
       })
     ].join('\n'),
     'utf8'
@@ -708,4 +714,92 @@ test('閘門 D 程式碼寫入: 無上限工具縮排 JSON、高單價 AI API �
     }
   });
   assert.deepEqual(mockedPartialEdit, { decision: 'allow' });
+});
+
+test('閘門 C & D 應用程式重試護欄: 評估過高 QPS／併發／重試、無上限重試迴圈與重試不可重試錯誤應 force_ask，安全重試設定則 allow', (t) => {
+  const cwd = makeTempWorkspace(t);
+  writeSafeEvalConfig(cwd);
+
+  // 1) 閘門 C：CLI 傳入過高 --qps / --concurrency / --max-retries -> force_ask
+  const highQpsCmd = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'run_command',
+      args: { CommandLine: 'agents-cli eval grade --qps 5 --concurrency 10 --max-retries 6' }
+    }
+  });
+  assert.equal(highQpsCmd.decision, 'force_ask');
+  assert.match(highQpsCmd.reason, /--qps 5/);
+  assert.match(highQpsCmd.reason, /併發數 10/);
+  assert.match(highQpsCmd.reason, /重試上限 6/);
+
+  const safeEvalCmd = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'run_command',
+      args: { CommandLine: 'agents-cli eval grade --qps 0.5 --concurrency 2 --max-retries 2' }
+    }
+  });
+  assert.deepEqual(safeEvalCmd, { decision: 'allow' });
+
+  // 2) 閘門 D：eval_config.yaml 寫入過高 max_retries / qps -> force_ask
+  const riskyEvalCfgWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'tests', 'eval', 'eval_config.yaml'),
+        Content: 'metrics_to_run:\n  - deterministic_linter_check\nmax_retries: 6\nqps: 4\n'
+      }
+    }
+  });
+  assert.equal(riskyEvalCfgWrite.decision, 'force_ask');
+  assert.match(riskyEvalCfgWrite.reason, /重試上限設為 6/);
+  assert.match(riskyEvalCfgWrite.reason, /QPS 設為 4/);
+
+  // 3) 閘門 D：程式碼寫入無上限 @retry 或對 403/InvalidArgument 重試 -> force_ask
+  const unboundedRetryWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'src', 'pipeline.py'),
+        Content: 'from tenacity import retry\n@retry()\ndef call_eval():\n    pass\n'
+      }
+    }
+  });
+  assert.equal(unboundedRetryWrite.decision, 'force_ask');
+  assert.match(unboundedRetryWrite.reason, /無上限重試迴圈/);
+
+  const nonRetriableWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'src', 'retry_http.py'),
+        Content: 'RETRY_CODES = [403, 500]\nretryable_statuses = [400, 403, 503]\n'
+      }
+    }
+  });
+  assert.equal(nonRetriableWrite.decision, 'force_ask');
+  assert.match(nonRetriableWrite.reason, /不可重試 HTTP 狀態碼/);
+
+  // 4) 安全重試寫法（<= 3 次＋有上限指數退避＋僅重試暫時性錯誤）-> allow
+  const safeRetryWrite = evaluatePreToolUse({
+    cwd,
+    toolCall: {
+      name: 'write_file',
+      args: {
+        Path: path.join(cwd, 'src', 'safe_pipeline.py'),
+        Content: [
+          'from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential',
+          'from google.api_core.exceptions import ServiceUnavailable',
+          '@retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=30), retry=retry_if_exception_type(ServiceUnavailable))',
+          'def call_eval(client):',
+          '    return client.models.generate_content(model="gemini-2.5-flash", contents="ok")'
+        ].join('\n')
+      }
+    }
+  });
+  assert.deepEqual(safeRetryWrite, { decision: 'allow' });
 });

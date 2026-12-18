@@ -215,3 +215,80 @@ test('端到端 CLI 執行 scripts/cost-audit.mjs --hook 應輸出嚴格 Session
   });
   assert.deepEqual(JSON.parse(malformedOut), {});
 });
+
+test('auditProject 應偵測無上限重試迴圈、重試不可重試錯誤與過高評估重試／QPS，並放行安全有上限指數退避', (t) => {
+  const riskyDir = makeTempProject(t);
+
+  writeRel(
+    riskyDir,
+    'tests/eval/eval_config.yaml',
+    'metrics_to_run:\n  - deterministic_linter_check\nmax_retries: 8\nqps: 5\nconcurrency: 12\n'
+  );
+  writeRel(
+    riskyDir,
+    'src/eval_runner.py',
+    [
+      'from tenacity import retry, retry_if_exception_type, stop_after_attempt',
+      'from google.api_core.exceptions import PermissionDenied, ResourceExhausted',
+      '',
+      '@retry()',
+      'def run_unbounded():',
+      '    pass',
+      '',
+      '@retry(stop=stop_after_attempt(3), retry=retry_if_exception_type(PermissionDenied))',
+      'def run_non_retriable():',
+      '    pass',
+      '',
+      '@retry(stop=stop_after_attempt(3), retry=retry_if_exception_type(ResourceExhausted))',
+      'def run_no_backoff():',
+      '    pass',
+      '',
+      'def loop_llm(client):',
+      '    while True:',
+      '        client.models.generate_content(model="gemini-2.5-flash", contents="hi")'
+    ].join('\n')
+  );
+  writeRel(
+    riskyDir,
+    'src/http_client.py',
+    'status_forcelist = [400, 403, 429, 500]\nmax_retries = 10\n'
+  );
+
+  const report = auditProject(riskyDir);
+  const ids = new Set(report.findings.map((f) => f.id));
+
+  assert.equal(report.summary.passed, false);
+  assert.ok(ids.has('eval_config_excessive_retries'));
+  assert.ok(ids.has('eval_config_high_qps'));
+  assert.ok(ids.has('eval_config_high_concurrency'));
+  assert.ok(ids.has('unbounded_retry_loop'));
+  assert.ok(ids.has('retry_on_non_retriable_limit'));
+  assert.ok(ids.has('unbounded_retry_backoff'));
+  assert.ok(ids.has('excessive_retry_cap'));
+  assert.ok(report.cloudChecklist.some((item) => item.includes('Anomalies')));
+
+  // 安全對照組：有上限重試（<= 3）＋有上限指數退避＋不含 400/403 不可重試錯誤 -> 0 findings
+  const safeDir = makeTempProject(t);
+  writeRel(
+    safeDir,
+    'tests/eval/eval_config.yaml',
+    'metrics_to_run:\n  - deterministic_linter_check\nmax_retries: 2\nqps: 0.5\nconcurrency: 2\n'
+  );
+  writeRel(
+    safeDir,
+    'src/eval_runner.py',
+    [
+      'from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential',
+      'from google.api_core.exceptions import ServiceUnavailable',
+      '',
+      '@retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=30), retry=retry_if_exception_type(ServiceUnavailable))',
+      'def run_safe(client):',
+      '    return client.models.generate_content(model="gemini-2.5-flash", contents="ok")'
+    ].join('\n')
+  );
+  writeRel(safeDir, 'src/http_client.py', 'status_forcelist = [500, 502, 503]\nmax_retries = 3\n');
+
+  const safeReport = auditProject(safeDir);
+  assert.equal(safeReport.summary.passed, true);
+  assert.deepEqual(safeReport.findings, []);
+});
