@@ -722,4 +722,123 @@ test('checkEnv 情境 I: 若同帳單專案不在 projects list 結果內，應�
   assert.deepEqual(res.protectedProjects, ['proj-main', 'proj-overflow']);
   assert.deepEqual(res.unprotectedBillingProjects, []);
   assert.deepEqual(res.projectGuardStatus['proj-overflow'].activeLayers, ['budget_guard']);
+  assert.equal(
+    res.anomalyConsoleUrl,
+    'https://console.cloud.google.com/billing/01TEST-9999/anomalies'
+  );
+});
+
+test('checkEnv 情境 J: anomalyConsoleUrl 應支援從單一 openBillingAccounts 推斷並在無帳單時回退標準網址', () => {
+  const fsImpl = createMockFs({
+    files: {
+      '/opt/homebrew/bin/gcloud': '#!/bin/sh',
+      '/Users/test/.config/gcloud': '',
+      '/Users/test/.config/gcloud/active_config': 'default',
+      '/Users/test/.config/gcloud/application_default_credentials.json': '{"quota_project_id": "proj-1"}'
+    }
+  });
+
+  const singleOpenRes = checkEnv({
+    deps: {
+      platform: 'darwin',
+      env: { PATH: '/opt/homebrew/bin:/usr/bin' },
+      homedir: '/Users/test',
+      fsImpl,
+      execSyncImpl: (cmd) => {
+        if (cmd.includes('--version')) return 'Google Cloud SDK 571.0.0\n';
+        if (cmd.includes('config get-value account')) return 'user@example.com\n';
+        if (cmd.includes('config get-value project')) return 'proj-1\n';
+        if (cmd.includes('billing projects describe')) {
+          return JSON.stringify({ billingEnabled: false, billingAccountName: '' });
+        }
+        if (cmd.includes('billing accounts list')) {
+          return JSON.stringify([
+            { name: 'billingAccounts/0154ED-964B54-8D7CF0', displayName: 'Main', currencyCode: 'TWD', open: true }
+          ]);
+        }
+        return '';
+      }
+    }
+  });
+  assert.equal(
+    singleOpenRes.anomalyConsoleUrl,
+    'https://console.cloud.google.com/billing/0154ED-964B54-8D7CF0/anomalies'
+  );
+
+  const fallbackRes = checkEnv({
+    deps: {
+      platform: 'darwin',
+      env: { PATH: '/opt/homebrew/bin:/usr/bin' },
+      homedir: '/Users/test',
+      fsImpl,
+      execSyncImpl: (cmd) => {
+        if (cmd.includes('--version')) return 'Google Cloud SDK 571.0.0\n';
+        if (cmd.includes('config get-value account')) return 'user@example.com\n';
+        if (cmd.includes('config get-value project')) return '(unset)\n';
+        if (cmd.includes('billing accounts list')) return '[]';
+        if (cmd.includes('projects list')) return '[]';
+        return '';
+      }
+    }
+  });
+  assert.equal(fallbackRes.anomalyConsoleUrl, 'https://console.cloud.google.com/billing/anomalies');
+  assert.match(fallbackRes.costGuardReminder, /anomalyConsoleUrl/);
+});
+
+test('checkEnv 情境 K: 應一律回傳所有開放帳單帳戶與未連線專案，並支援 --billing-account 切換檢視目標帳單', () => {
+  const fsImpl = createMockFs({
+    files: {
+      '/opt/homebrew/bin/gcloud': '#!/bin/sh',
+      '/Users/test/.config/gcloud': '',
+      '/Users/test/.config/gcloud/active_config': 'default',
+      '/Users/test/.config/gcloud/application_default_credentials.json': '{"quota_project_id": "proj-a"}'
+    }
+  });
+
+  const res = checkEnv({
+    billingAccountId: '01BA-SECOND',
+    deps: {
+      platform: 'darwin',
+      env: { PATH: '/opt/homebrew/bin:/usr/bin' },
+      homedir: '/Users/test',
+      fsImpl,
+      execSyncImpl: (cmd) => {
+        if (cmd.includes('--version')) return 'Google Cloud SDK 571.0.0\n';
+        if (cmd.includes('config get-value account')) return 'user@example.com\n';
+        if (cmd.includes('config get-value project')) return 'proj-a\n';
+        if (cmd.includes('billing projects describe proj-a')) {
+          return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-FIRST' });
+        }
+        if (cmd.includes('billing accounts list')) {
+          return JSON.stringify([
+            { name: 'billingAccounts/01BA-FIRST', displayName: 'Primary', currencyCode: 'TWD', open: true },
+            { name: 'billingAccounts/01BA-SECOND', displayName: 'Secondary', currencyCode: 'USD', open: true }
+          ]);
+        }
+        if (cmd.includes('billing projects list --billing-account=01BA-SECOND')) {
+          return JSON.stringify([{ projectId: 'proj-b', billingEnabled: true }]);
+        }
+        if (cmd.includes('projects list')) {
+          return JSON.stringify([
+            { projectId: 'proj-a', name: 'Project A', projectNumber: '111', labels: {} },
+            { projectId: 'proj-b', name: 'Project B', projectNumber: '222', labels: { agy_managed: 'true', agy_spend_cap: 'active' } },
+            { projectId: 'proj-c', name: 'Project C', projectNumber: '333', labels: {} }
+          ]);
+        }
+        return '';
+      }
+    }
+  });
+
+  assert.equal(res.status, 'ready');
+  assert.equal(res.selectedBillingAccountId, '01BA-SECOND');
+  assert.equal(res.billingCurrency, 'USD');
+  assert.equal(res.billingAccountDisplayName, 'Secondary');
+  assert.equal(res.openBillingAccounts.length, 2);
+  assert.deepEqual(res.billingAccountProjects, [{ projectId: 'proj-b', billingEnabled: true }]);
+  assert.deepEqual(
+    res.unlinkedProjects.map((p) => p.projectId),
+    ['proj-a', 'proj-c']
+  );
+  assert.equal(res.anomalyConsoleUrl, 'https://console.cloud.google.com/billing/01BA-SECOND/anomalies');
 });

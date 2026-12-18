@@ -1,331 +1,226 @@
 ---
 name: setup-guard
-description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 macOS)，設定 Agent Platform 認證模式，提供三層可自由多選組合之雲端防刷卡保護（Google 官方原生 Spend Cap 消費上限、Cloud Monitoring 1–3 分鐘詞元／429 脈搏斷電、多專案共用 90% 抵免額雲端自動熔斷），並支援解除 Spend Cap 鎖定、暫停脈搏斷電與多選重啟帳單（自費繼續執行）。當使用者輸入 /antigravity-agent-platform:setup-guard 或要求設定 Agent Platform、檢查 gcloud 環境、設定 Spend Cap / 脈搏斷電 / 90% 熔斷防刷卡、解除消費上限或重啟專案帳單時觸發。
+description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 macOS)，以帳單帳戶為核心提供三段式互動設定流程（選擇帳單帳戶 → 複選全面設定／連線專案／斷開專案 → 依選擇調整與選配防護清理），涵蓋 Agent Platform 認證、三層雲端防刷卡（Spend Cap、Cloud Monitoring 1–3 分鐘脈搏斷電、90% 抵免額熔斷）、Vertex AI 配額與費用異常偵測。當使用者輸入 /antigravity-agent-platform:setup-guard 或要求設定 Agent Platform、管理帳單帳戶連線／斷開專案、設定或解除防刷卡保護時觸發。
 ---
 
-# Agent Platform Setup with Multi-Layer Cloud Billing Guard
+# Agent Platform Setup & Billing Account Guard
 
-本技能引導使用者在跨平台環境（Windows / macOS / Linux）下，全自動完成 Google Cloud SDK（`gcloud`）檢查與安裝、帳號登入與 ADC 綁定、設定 Agent Platform 雲端專案認證，並依需求自由多選組合**三層雲端防刷卡機制**：
-1. **快警報 2 — Google 官方原生消費上限（`Spend Cap`）**：免部署函式，數分鐘內自動暫停超額服務（Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions）新請求，不刪資料、每月自動重置。
-2. **快警報 1 — `Cloud Monitoring` 1–3 分鐘脈搏斷電**：監控 5 分鐘 Vertex AI 詞元暴衝與 HTTP `429` 風暴，1–3 分鐘內透過 Pub/Sub 觸發 `billing-kill-switch-fn` 精準拔除失控專案帳單。
-3. **慢警報總兜底 — 90% 抵免額雲端預算自動熔斷**：追蹤多專案共用抵免額池與全部 GCP 服務累計用量，達 90% 時批次解除所有受保護專案帳單。
+本技能在跨平台環境（Windows / macOS / Linux）下完成 `gcloud` 檢查與認證，並以**帳單帳戶（Billing Account）三段式互動流程**管理專案連線／斷開與**三層可自由組合的雲端防刷卡機制**：
+1. **快警報 2 — 官方原生消費上限（`Spend Cap`）**：免部署函式，達預估毛額 100% 時數分鐘內暫停超額服務（Vertex AI / Gemini API / Cloud Run / Cloud Run functions）新請求，不刪資料、每月重置。
+2. **快警報 1 — `Cloud Monitoring` 1–3 分鐘脈搏斷電**：監控 5 分鐘 Vertex AI 詞元暴衝與 HTTP `429` 風暴，1–3 分鐘內透過 Pub/Sub 精準拔除失控專案帳單。
+3. **慢警報總兜底 — 90% 抵免額雲端自動熔斷**：追蹤多專案共用抵免額池與全部 GCP 服務累計用量，達 90% 批次解除受保護專案帳單。
 
 ## ⚠️ References 參照指引
-
-本技能在執行過程中，會按需載入下列參考文件：
-- [`references/install-gcloud.md`](references/install-gcloud.md) — 跨平台 (Windows & macOS) 安裝與認證詳細指令
-- [`references/agent-platform-setup.md`](references/agent-platform-setup.md) — Agent Platform 認證與雲端專案設定
-- [`references/billing-guard.md`](references/billing-guard.md) — 三層雲端防刷卡聯防架構（Spend Cap ＋ 脈搏斷電 ＋ 90% 預算熔斷）與復原指南
+- [`references/install-gcloud.md`](references/install-gcloud.md) — 跨平台安裝與認證詳細指令
+- [`references/agent-platform-setup.md`](references/agent-platform-setup.md) — Agent Platform 認證與專案切換
+- [`references/billing-guard.md`](references/billing-guard.md) — 多層雲端防刷卡、配額上限、費用異常偵測與復原指南
 
 ---
 
 ## 🔄 核心作業流程
 
-### 步驟 0：免責宣告與安全確認
+### 步驟 0：免責宣告
 向使用者說明：
-> ⚠️ **免責與風險警告**：本設定將協助您配置 Agent Platform 與多層雲端防刷卡保護（官方原生 `Spend Cap`、`Cloud Monitoring` 1–3 分鐘脈搏斷電、90% 預算自動熔斷）。由於 Google Cloud API 未開放自動讀取「促銷抵免額（Promotional Credits）」剩餘額度，且官方消費上限與計費遙測均非零毫秒即時切斷，使用者仍須自行至 Google Cloud 控制台（帳單 > 抵免額）確認各筆抵免額之適用產品範圍、有效期限與實際消耗狀況。本外掛程式僅提供輔助防護，**對任何雲端超額費用、信用卡扣款或額外支出概不負責**。
-
----
+> ⚠️ **免責與風險警告**：本流程將協助管理帳單帳戶專案連結與多層雲端防刷卡保護（`Spend Cap`、`Cloud Monitoring` 脈搏斷電、90% 預算熔斷），並引導補齊 Vertex AI 配額上限與費用異常偵測（Cost Anomaly Detection）。因 GCP API 未開放讀取促銷抵免額餘額，且 `Spend Cap` **不會中斷進行中請求（in-flight requests）**並具短暫回報延遲，標準預算亦有數小時遙測延遲，請務必預留緩衝金額並定期至 Console（帳單 > 抵免額 / 異常狀況）檢視。本外掛僅供輔助防護，**對任何超額費用或信用卡扣款概不負責**。
 
 ### 步驟 1：跨平台環境預檢
-執行預檢腳本，偵測作業系統、gcloud 安裝路徑、沙盒／權限與網路狀態、帳號登入、ADC 狀態、目標專案綁定之帳單帳戶與預設幣別（`billingCurrency`，如 `TWD` 或 `USD`）、同帳單帳戶關聯專案清單（`billingAccountProjects` / `accessibleProjects`）、現有熔斷函式所保護的專案清單（`killSwitchProtectedProjects`），以及**同帳單下尚未納入熔斷保護之裸奔專案（`unprotectedBillingProjects`）與各專案 Vertex AI 配額設定連結（`quotaConsoleUrls`）**：
-> 💡 若當前工作目錄非本外掛根目錄，請將下方指令中的 `skills/setup-guard/scripts/...`（以及步驟 5 的 `cloud-function/...`）替換為實際外掛安裝路徑 `<PLUGIN_DIR>/...`。
+> 💡 非外掛根目錄時請將腳本與 `cloud-function/` 路徑替換為 `<PLUGIN_DIR>/...`。
 ```bash
 node skills/setup-guard/scripts/check-env.mjs
 ```
+依 `status` 與旗標分流：
+* **狀態 S（`sandbox_or_permission_blocked` / `network_blocked` 或 `configAccessBlocked` / `networkBlocked`）**：**嚴禁誤判為未安裝或未綁帳單**；說明 `gcloudPath`、`gcloudVersion` 與受限原因後，改以非沙盒（`BypassSandbox: true`）或本機終端機重檢。
+* **狀態 E（`gcloud_broken`）**：顯示 `gcloudPath` 與 `gcloudError`，協助排查 `CLOUDSDK_PYTHON` 或 SDK 完整性，不可誤導重裝。
+* **狀態 A（`missing_gcloud`）** → **步驟 2**；**狀態 B（`not_authenticated`）** → **步驟 3**。
+* **狀態 C（已安裝且已登入）** → 進入 **步驟 4（三段式帳單帳戶互動流程）**。
 
-根據檢查結果（`status` 與相關布林旗標）分流：
-* **狀態 S：沙盒／權限／網路受限（`status` 為 `sandbox_or_permission_blocked` 或 `network_blocked`，或 `configAccessBlocked: true` / `networkBlocked: true`）**
-  - **嚴禁誤判為「未安裝 `gcloud`」或「未綁定帳單」**。
-  - 向使用者說明已偵測到的 `gcloudPath`、`gcloudVersion` 與受限原因（例如沙盒禁止存取 `gcloudConfigDir` 或沙盒無網路連線），並以非沙盒模式（請求使用者授權 `BypassSandbox: true`）重新執行預檢，或引導使用者於本機終端機執行。
-* **狀態 E：已安裝但無法執行（`status` 為 `gcloud_broken`）**
-  - 顯示 `gcloudPath` 與 `gcloudError`，協助排查 Python 環境（`CLOUDSDK_PYTHON`）或 SDK 安裝完整性；**不可誤導使用者重新安裝外掛已找到的系統工具**。
-* **狀態 A：未安裝 gcloud CLI（`status` 為 `missing_gcloud`，`gcloudInstalled: false`）** → 進入 **步驟 2（安裝協助）**
-* **狀態 B：已安裝但尚未登入帳號（`status` 為 `not_authenticated`）** → 進入 **步驟 3（帳號登入與綁定）**
-* **狀態 C：已安裝且已登入（`status` 為 `no_project`、`billing_disabled`、`adc_missing`、`adc_mismatch` 或 `ready`）**
-  - 若使用者已明確要求「重啟帳單／取消熔斷／解除 Spend Cap／暫停脈搏斷電／自費繼續執行」，直接進入 **進階模式：解除防護或重啟專案帳單**。
-  - 若偵測到 `killSwitchFunctionDeployed: true`（或 `status` 為 `billing_disabled`），**必須先呼叫 `ask_question`** 讓使用者選擇本次操作模式：
-    ```json
+### 步驟 2：跨平台 gcloud 安裝（詳見 [`references/install-gcloud.md`](references/install-gcloud.md)）
+- **Windows**：優先 `winget install -e --id Google.CloudSDK --accept-source-agreements --accept-package-agreements`；無 winget 則下載 `GoogleCloudSDKInstaller.exe`。
+- **macOS**：優先 `brew install --cask gcloud-cli`；無 Homebrew 則執行 `curl https://sdk.cloud.google.com | bash && exec -l $SHELL`。
+- 安裝後以 `gcloud --version` 驗證。
+
+### 步驟 3：gcloud 帳號登入與 ADC 綁定
+```bash
+gcloud auth login
+gcloud auth application-default login --project=<PROJECT_ID>
+```
+
+---
+
+### 步驟 4：三段式帳單帳戶 `ask_question` 互動流程
+
+#### 4.1【第一次對話】選擇要設定的帳單帳戶（單選）
+- 依 `check-env.mjs` 取得的 `openBillingAccounts` 動態產生選項（格式 `<ACCOUNT_ID> — <DISPLAY_NAME> (<CURRENCY>)`，將目前預設專案綁定的帳單帳戶置於首位加 `(Recommended)`）。
+- 若僅偵測到 0 或 1 個開放帳單帳戶，務必補上輔助選項確保 `options` 至少 2 項（嚴禁傳入空陣列）。
+```json
+{
+  "questions": [
     {
-      "questions": [
-        {
-          "question": "偵測到環境已設定雲端熔斷或帳單停用，請選擇本次要執行的操作模式：",
-          "is_multi_select": false,
-          "options": [
-            "(Recommended) 新增或更新雲端防刷卡保護（自由勾選 Spend Cap／1–3 分鐘脈搏斷電／90% 預算熔斷）",
-            "解除 Spend Cap 鎖定、暫停脈搏斷電，或重啟專案帳單並取消熔斷（自費繼續執行）"
-          ]
-        }
+      "question": "請選擇本次要設定或管理的 Google Cloud 帳單帳戶：",
+      "is_multi_select": false,
+      "options": [
+        "(Recommended) <BILLING_ACCOUNT_1> — <DISPLAY_NAME_1> (<CURRENCY_1>)",
+        "<BILLING_ACCOUNT_2> — <DISPLAY_NAME_2> (<CURRENCY_2>)"
       ]
     }
-    ```
-    - 選擇前者 → 進入 **步驟 4（多選目標專案與雲端防護層）**。
-    - 選擇後者 → 進入 **進階模式：解除防護或重啟專案帳單**。
-  - 其餘情況直接進入 **步驟 4（多選目標專案與雲端防護層）**。
+  ]
+}
+```
+- 取得使用者選定的 `<BILLING_ACCOUNT_ID>` 後，若與初次預檢的 `selectedBillingAccountId` 不同，立刻執行以下指令同步該帳單帳戶的 `billingAccountProjects`（已連線專案）、`unlinkedProjects`（未連線專案）、`billingCurrency` 與 `anomalyConsoleUrl`：
+  ```bash
+  node skills/setup-guard/scripts/check-env.mjs --billing-account=<BILLING_ACCOUNT_ID>
+  ```
 
----
+#### 4.2【第二次對話】選擇針對此帳單帳戶要執行的操作（可複選）
+- 先簡要列出該帳單帳戶目前的「已連線專案（含現有防護標籤摘要）」與「尚未連線到此帳單帳戶的專案數」，再呼叫 `ask_question`（**必須設定 `"is_multi_select": true`**）：
+```json
+{
+  "questions": [
+    {
+      "question": "請選擇要針對帳單帳戶 <BILLING_ACCOUNT_ID> 執行的項目（可複選，可單選一項或同時組合）：",
+      "is_multi_select": true,
+      "options": [
+        "(Recommended) 1. 使用這個 skills 進行全面設定（設定／更新三層雲端防刷卡、開通 API、配額與費用異常偵測；或解除既有防護）",
+        "2. 這個帳單帳戶要連線的專案（將指定 GCP 專案連結到此帳單帳戶）",
+        "3. 這個帳單帳戶要斷開的專案（解除指定 GCP 專案與此帳單帳戶的連結）"
+      ]
+    }
+  ]
+}
+```
+- **空帳單帳戶防呆規則**：`Spend Cap`、`Cloud Monitoring` 脈搏斷電與 90% 熔斷函式皆須依附已連線專案，無法對 0 個已連線專案的空白帳單帳戶單獨設定。若該帳單帳戶目前為 0 個已連線專案且使用者只勾選「選項 1」，須明確說明此技術限制，並在 4.3【第三次對話】自動補上「選項 2（選擇要連線到此帳單帳戶的專案）」題組，完成連線後再接續全面設定。
 
-### 步驟 2：跨平台 gcloud 安裝協助（Windows & macOS）
+#### 4.3【第三次對話】依第二次對話勾選項目動態組合調整選項
+僅將本次勾選項目對應的問題放進同一批 `ask_question`（候選專案若少於 2 個，補上 `"改於下方自訂輸入欄手動輸入專案 ID（多個以逗號分隔）"`；題幹與選項嚴禁寫死特定模型版本）：
 
-向使用者說明偵測到的作業系統，並提供最佳安裝路徑：
-
-#### 若為 Windows 平台：
-1. **優先使用 winget 自動安裝**：
-   ```powershell
-   winget install -e --id Google.CloudSDK --accept-source-agreements --accept-package-agreements
-   ```
-2. **若無 winget**：引導下載官方安裝包 `https://dl.google.com/dl/cloudsdk/channels/rapid/GoogleCloudSDKInstaller.exe` 並完成安裝。
-3. 安裝完成後驗證：`gcloud --version`（必要時以絕對路徑呼叫）。
-
-#### 若為 macOS 平台：
-1. **優先使用 Homebrew 安裝**：
-   ```bash
-   brew install --cask gcloud-cli
-   ```
-2. **若無 Homebrew**：使用官方 curl 腳本：
-   ```bash
-   curl https://sdk.cloud.google.com | bash
-   exec -l $SHELL
-   ```
-3. 安裝完成後驗證：`gcloud --version`。
-
----
-
-### 步驟 3：gcloud 帳號登入與 ADC 憑證綁定
-
-向使用者說明即將開啟瀏覽器進行 Google 帳號授權：
-1. **登入 Google 帳號**：
-   ```bash
-   gcloud auth login
-   ```
-2. **設定應用程式預設憑證 (ADC)**：
-   ```bash
-   gcloud auth application-default login --project=<PROJECT_ID>
-   ```
-3. 確認憑證檔案已正確生成於使用者目錄。
-
----
-
-### 步驟 4：多選確認目標專案、自由勾選雲端防護層與參數
-
-#### 4.1【強制第一批詢問】多選目標專案 ＋ 多選雲端防護層
-- **目標專案必須多選且不得寫死模型版本**：
-  - 問題 1 必須設定 `"is_multi_select": true`。
-  - 問題 1 的 `question` 題幹必須固定寫為：`請選擇要設定 Agent Platform 90% 自動熔斷保護的目標 Google Cloud 專案`。
-  - 題幹與選項中**嚴禁寫死特定模型版本**。
-  - 依 `check-env.mjs` 偵測結果（`billingAccountProjects` 優先，若無則用 `accessibleProjects` 或 `currentProject`）動態填入各專案 ID 作為多選選項；若偵測到的專案少於 2 個，請補上 `"改於下方自訂輸入欄手動輸入其他專案 ID（多個專案以逗號分隔）"`。
-- **雲端三層防護自由勾選（多選）**：
-  - 問題 2 必須設定 `"is_multi_select": true`，讓使用者自由勾選任意 1–3 層（若需先簡要說明三層差異：Spend Cap 防指定服務數分鐘超支、Monitoring 脈搏斷電防 1–3 分鐘詞元／429 失控暴衝、90% 預算熔斷防跨日全服務總花費）。
+- **A. 若勾選「3. 要斷開的專案」**（需該帳單下已有已連線專案；若無則說明無可斷開專案）：
   ```json
   {
-    "questions": [
-      {
-        "question": "請選擇要設定 Agent Platform 90% 自動熔斷保護的目標 Google Cloud 專案",
-        "is_multi_select": true,
-        "options": [
-          "<PROJECT_ID_1>",
-          "<PROJECT_ID_2>"
-        ]
-      },
-      {
-        "question": "請選擇要為所選專案啟用的雲端防刷卡保護層（可複選任意組合）：",
-        "is_multi_select": true,
-        "options": [
-          "(Recommended) Google 官方原生消費上限（Spend Cap）— 數分鐘內自動暫停超額服務新請求（Vertex AI / Gemini API / Cloud Run），免部署函式、自訂每月上限",
-          "Cloud Monitoring 1–3 分鐘脈搏斷電 — 詞元暴衝或 HTTP 429 風暴時 1–3 分鐘自動拔除該專案帳單（需部署熔斷函式；正常重度批次可能誤觸）",
-          "90% 抵免額雲端預算熔斷 — 追蹤多專案共用抵免額池與全部 GCP 服務跨日總兜底（需部署熔斷函式；具數小時遙測延遲）"
-        ]
-      }
+    "question": "請選擇要與帳單帳戶 <BILLING_ACCOUNT_ID> 斷開連結的 Google Cloud 專案：",
+    "is_multi_select": true,
+    "options": ["<LINKED_PROJECT_1>", "<LINKED_PROJECT_2>"]
+  },
+  {
+    "question": "斷開上述專案與帳單帳戶的連結時，是否要同時清理這些專案於此帳單下的防刷卡保護設定（Spend Cap、Cloud Monitoring 脈搏斷電、90% 預算過濾與專案標籤）？",
+    "is_multi_select": false,
+    "options": [
+      "(Recommended) 是，斷開帳單並同步清理既有防刷卡保護設定（--cleanup-guards）",
+      "否，僅斷開帳單連結（gcloud billing projects unlink），保留既有設定不動"
     ]
   }
   ```
 
-#### 4.2【強制第二批詢問】依勾選的防護層收集自訂金額與門檻（嚴禁猜測或硬編碼金額）
-- ⚠️ **工具限制與防誤導規範**：`ask_question` 每個問題的 `options` 陣列**至少需 2 個非金額的功能性選項**（嚴禁傳入 `[]`，亦嚴禁列出硬編碼預設金額如 `500 TWD`、`1500 TWD`），請引導使用者於自訂輸入欄（Other / Write-in）直接輸入符合帳單幣別（`billingCurrency`）的純數字。
-- 僅將**使用者已勾選之防護層**對應的問題放進本次 `ask_question` 陣列：
-  - **若勾選「Google 官方原生消費上限（Spend Cap）」**，加入下列 2 題：
-    ```json
-    {
-      "question": "請選擇要套用 Google 官方原生消費上限（Spend Cap）的目標服務（GCP 規範每筆上限限定單一專案 × 單一服務，腳本會自動逐一建立）：",
-      "is_multi_select": true,
-      "options": [
-        "(Recommended) Vertex AI / Agent Platform (vertex-ai)",
-        "Gemini API (gemini-api)",
-        "Cloud Run (cloud-run)",
-        "Cloud Run functions (cloud-run-functions)"
-      ]
-    },
-    {
-      "question": "請於下方自訂輸入欄（Other / Write-in）直接輸入每項服務每月的官方消費上限（Spend Cap）金額（純數字，與帳單幣別 <billingCurrency> 相符；觸及上限後數分鐘內會自動暫停該服務新請求，每月 1 號自動重置）：",
-      "is_multi_select": false,
-      "options": [
-        "我還不確定每月上限金額，請先說明 Spend Cap 運作與估價方式",
-        "略過本次 Spend Cap 設定"
-      ]
-    }
-    ```
-  - **若勾選「Cloud Monitoring 1–3 分鐘脈搏斷電」**，加入下列 1 題（同時提醒：重度合法批次可能觸發拔帳單，且 GCP 預告 Alerting Policy 最快自 2027/09/01 起微額計費）：
-    ```json
-    {
-      "question": "請選擇 Cloud Monitoring 1–3 分鐘脈搏斷電的觸發門檻（以 5 分鐘累計計算；如需自訂可於自訂輸入欄輸入，例如「詞元 1000000、429 30次」）：",
-      "is_multi_select": false,
-      "options": [
-        "(Recommended) 使用預設安全門檻 — 每 5 分鐘 Vertex AI 超過 2,000,000 詞元 或 HTTP 429 超過 50 次即拔除該專案帳單",
-        "使用較嚴格門檻 — 每 5 分鐘 Vertex AI 超過 500,000 詞元 或 HTTP 429 超過 20 次即拔除該專案帳單"
-      ]
-    }
-    ```
-  - **若勾選「90% 抵免額雲端預算熔斷」**，加入下列 2 題（並說明 `custom` 從設定當日起算可排除歷史已用抵免額、`exclude-all-credits` 追蹤抵免前原始花費、同帳單多筆抵免額會自動無縫切換）：
-    ```json
-    {
-      "question": "請於下方自訂輸入欄（Other / Write-in）直接輸入您在 Google Cloud「帳單 > 抵免額 (Credits)」中目前剩餘可用抵免額加總後的總金額（請直接輸入與帳單幣別相符的純數字，例如 10 或 1300；系統將於後續消耗達 90% 時自動斷電解綁）：",
-      "is_multi_select": false,
-      "options": [
-        "我還不清楚抵免額總額，請先指引我至 Google Cloud 控制台查詢",
-        "暫不設定或略過 90% 雲端自動熔斷預算"
-      ]
-    },
-    {
-      "question": "請選擇 90% 抵免額預算的計算起點與週期：",
-      "is_multi_select": false,
-      "options": [
-        "(Recommended) 從今日起算 (custom / --start-date) — 僅追蹤今日起之新增消耗，排除過去已用完之歷史抵免額",
-        "每月重置 (month) — 每月 1 號歸零重算，適合每月固定發放且當月尚無歷史消耗之抵免額"
-      ]
-    }
-    ```
+- **B. 若勾選「2. 要連線的專案」**（或空帳單選了選項 1）：
+  ```json
+  {
+    "question": "請選擇要連線至帳單帳戶 <BILLING_ACCOUNT_ID> 的 Google Cloud 專案：",
+    "is_multi_select": true,
+    "options": ["<UNLINKED_PROJECT_1>", "<UNLINKED_PROJECT_2>"]
+  },
+  {
+    "question": "請確認您已知悉：將所選專案連線至帳單帳戶 <BILLING_ACCOUNT_ID> 後，該專案產生的雲端用量將計入此帳單帳戶（超出抵免額將自費扣款），是否繼續連線？",
+    "is_multi_select": false,
+    "options": [
+      "(Recommended) 確認已知悉計費風險，將所選專案連線至此帳單帳戶",
+      "取消連線專案操作"
+    ]
+  }
+  ```
 
-#### 4.3 為所選目標專案啟用 Agent Platform 必要 API 與對齊本機設定
-- 若本機尚未設定預設專案或需對齊主要目標／控制專案：
-  ```bash
-  gcloud config set project <PROJECT_ID>
+- **C. 若勾選「1. 使用這個 skills 進行全面設定」**：
+  - 候選專案清單為該帳單帳戶已連線專案（若同時勾選選項 2，可於提示中註明「本次新連線專案將一併納管」；若同時勾選選項 3，不應納入本次要斷開的專案）。
+  ```json
+  {
+    "question": "請選擇要進行全面設定與防刷卡保護的目標 Google Cloud 專案：",
+    "is_multi_select": true,
+    "options": ["<TARGET_PROJECT_1>", "<TARGET_PROJECT_2>"]
+  },
+  {
+    "question": "請選擇要為所選專案執行的全面設定項目（可複選）：",
+    "is_multi_select": true,
+    "options": [
+      "(Recommended) Google 官方原生消費上限（Spend Cap）— 數分鐘內自動暫停超額服務新請求（免部署函式）",
+      "Cloud Monitoring 1–3 分鐘脈搏斷電 — 詞元暴衝或 HTTP 429 風暴時拔除該專案帳單（需部署熔斷函式）",
+      "90% 抵免額雲端預算熔斷 — 追蹤多專案共用抵免額池與全部 GCP 服務跨日兜底（需部署熔斷函式）",
+      "解除既有防護 — 解除 Spend Cap 鎖定、暫停／刪除脈搏斷電，或取消 90% 熔斷自費繼續執行"
+    ]
+  }
   ```
-- 為勾選的每一個目標專案啟用 Agent Platform 必要之雲端 API：
-  ```bash
-  gcloud services enable aiplatform.googleapis.com cloudaicompanion.googleapis.com generativelanguage.googleapis.com agentregistry.googleapis.com geminicloudassist.googleapis.com --project=<TARGET_PROJECT_ID>
-  ```
-- 若 `check-env.mjs` 顯示 `adc_missing` 或 `adc_mismatch`，請引導使用者於本機執行：
-  ```bash
-  gcloud auth application-default login --project=<PROJECT_ID>
-  ```
+
+#### 4.4【補充參數詢問】僅於勾選「選項 1」需自訂金額／門檻／解除確認時觸發
+⚠️ **防誤導硬性規範**：嚴禁猜測或硬編碼任何預設金額選項（如 `500 TWD`），每個金額題的 `options` 必須提供至少 2 個**非金額功能性選項**，引導使用者於自訂輸入欄（Other / Write-in）輸入符合帳單幣別 `<billingCurrency>` 的純數字。僅放進已勾選項目對應之問題：
+- **勾選 Spend Cap**：
+  1. 目標服務（`is_multi_select: true`）：`"(Recommended) Vertex AI / Agent Platform (vertex-ai)"`、`"Gemini API (gemini-api)"`、`"Cloud Run (cloud-run)"`、`"Cloud Run functions (cloud-run-functions)"`。
+  2. 每月上限金額（`is_multi_select: false`）：題幹引導於自訂輸入欄輸入純數字（幣別 `<billingCurrency>`），並提醒達 100% 預估毛額暫停新請求但**不中斷進行中請求且有短暫回報延遲，建議預留安全緩衝**；選項：`["我還不確定每月上限金額，請先說明 Spend Cap 運作與估價方式", "略過本次 Spend Cap 設定"]`。
+- **勾選 Cloud Monitoring 脈搏斷電**：
+  - 門檻（`is_multi_select: false`，提醒重度批次可能誤觸且 2027/09/01 起微額計費）：選項：`["(Recommended) 使用預設門檻 — 每 5 分鐘 Vertex AI > 2,000,000 詞元或 HTTP 429 > 50 次", "使用較嚴格門檻 — 每 5 分鐘 Vertex AI > 500,000 詞元或 HTTP 429 > 20 次"]`（自訂可由 Write-in 輸入）。
+- **勾選 90% 抵免額預算熔斷**：
+  1. 剩餘可用抵免額總金額（`is_multi_select: false`）：題幹引導於自訂輸入欄輸入純數字；選項：`["我還不清楚抵免額總額，請先指引我至 Google Cloud 控制台查詢", "略過 90% 雲端自動熔斷預算"]`。
+  2. 計算週期（`is_multi_select: false`）：選項：`["(Recommended) 從今日起算 (custom / --start-date) — 排除過去已用完之歷史抵免額", "每月重置 (month) — 每月 1 號歸零重算"]`。
+- **勾選解除既有防護**：
+  1. 解除動作（`is_multi_select: true`）：`["(Recommended) 重啟專案帳單並取消 90% 雲端熔斷（自費繼續）", "解除 Spend Cap 當月鎖定（AWAITING_NEXT_PERIOD）", "暫停或刪除 Cloud Monitoring 脈搏斷電警報"]`。
+  2. **自費風險確認（強制單選）**：`question: "請確認您已知悉：解除保護或重新連結帳單後，所選專案若超過剩餘抵免額將直接由綁定帳單帳戶自費扣款，是否繼續執行？"`；選項：`["(Recommended) 確認已知悉自費風險，立即執行", "取消操作，維持現有保護"]`。
 
 ---
 
-### 步驟 5：依勾選組合部署雲端防護（支援全部 7 種排列組合）
+### 步驟 5：依安全順序執行已確認的操作
 
-僅執行使用者在步驟 4 勾選的對應子步驟：
+必須嚴格依照 **「先斷開 → 再連線 → 最後全面設定／解除防護」** 順序執行，確保配額專案與受保護目標清單一致：
 
-#### 5A. 部署 Google 官方原生消費上限（`Spend Cap`）
-若使用者勾選了 **Spend Cap** 且已確認上限金額與目標服務（可為單一或多專案 × 單一或多服務）：
+#### 5A. 執行「3. 斷開專案」（若勾選）
+- 若選擇**同步清理既有防護**（先清 Spend Cap、脈搏警報與 90% 預算過濾／IAM，最後壓軸斷開控制專案帳單）：
+  ```bash
+  node skills/setup-guard/scripts/billing-projects.mjs --unlink --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<UNLINK_P1>,<UNLINK_P2> --cleanup-guards --control-project=<CONTROL_PROJECT_ID>
+  ```
+- 若選擇**僅斷開帳單連結**（保留既有設定不動）：
+  ```bash
+  node skills/setup-guard/scripts/billing-projects.mjs --unlink --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<UNLINK_P1>,<UNLINK_P2>
+  ```
+
+#### 5B. 執行「2. 連線專案」（若勾選且確認風險）
 ```bash
-node skills/setup-guard/scripts/spend-cap.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --services=<vertex-ai,gemini-api,...> --amount=<USER_CONFIRMED_MONTHLY_CAP>
+node skills/setup-guard/scripts/billing-projects.mjs --link --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<LINK_P1>,<LINK_P2>
 ```
-- 腳本會直接呼叫 Cloud Billing Budgets REST API v1（自動對齊帳單幣別、固定 `MONTH` 與 `EXCLUDE_ALL_CREDITS`、設定官方規範的 `50% / 80% / 100%` 門檻與 `enableProjectLevelRecipients: true`），對每個「專案 × 服務」冪等建立或更新 Spend Cap。
-- 若需檢視目前設定與狀態（`CONFIGURED` / `ENFORCED` / `AWAITING_NEXT_PERIOD`）：
-  ```bash
-  node skills/setup-guard/scripts/spend-cap.mjs --list --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2>
-  ```
 
-#### 5B. 部署 Cloud Run 熔斷函式（`billing-kill-switch-fn`）與 90% 共用預算
-只要使用者勾選了 **「Cloud Monitoring 1–3 分鐘脈搏斷電」** 或 **「90% 抵免額雲端預算熔斷」** 任一項，皆需部署支援雙警報格式（Budget ＋ Monitoring Schema 1.2）的 `billing-kill-switch-fn` 與 IAM 解綁權限：
-- **情境 1：勾選了「90% 抵免額雲端預算熔斷」（不論是否同時勾選脈搏斷電）**：
-  執行完整 `setup-killswitch.mjs`（會自動建立 Pub/Sub、部署／更新最新 `billing-kill-switch-fn`、綁定全專案 IAM 權限，並建立或更新共用 90% 預算）：
-  ```bash
-  node skills/setup-guard/scripts/setup-killswitch.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --amount=<USER_CONFIRMED_AMOUNT> --period=<custom|month>
-  ```
-  （亦可使用平台腳本 `bash cloud-function/deploy.sh` 或 `powershell -File "cloud-function/deploy.ps1"` 單獨部署函式；若需覆寫完全不相交之舊預算目標清單，依提示加上 `--sync-targets`。）
-- **情境 2：僅勾選「Cloud Monitoring 1–3 分鐘脈搏斷電」，未勾選「90% 預算熔斷」**：
-  使用 `--deploy-function-only` 僅部署 Pub/Sub 主題、`billing-kill-switch-fn` 與 IAM 權限（不建立 90% 預算、不需 `--amount`）：
-  ```bash
-  node skills/setup-guard/scripts/setup-killswitch.mjs --deploy-function-only --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID>
-  ```
-- **執行安全演練測試（Dry-Run Verification）**：
-  發送 `{"dryRun": true}` 至 Pub/Sub，驗證函式版本（`SOURCE_HASH`）與全部受保護專案之 Cloud Billing API 權限（不會實際拔除帳單）：
-  ```bash
-  node skills/setup-guard/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
-  ```
-
-#### 5C. 部署 `Cloud Monitoring` 1–3 分鐘脈搏斷電
-若使用者勾選了 **Cloud Monitoring 1–3 分鐘脈搏斷電**，在完成 5B 函式部署後執行：
-```bash
-node skills/setup-guard/scripts/monitoring-guard.mjs --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --token-threshold=<2000000> --rate-limit-threshold=<50>
-```
-- 腳本直接呼叫 Cloud Monitoring API v3（免裝 `gcloud beta` 元件），依安全順序對各目標專案啟用 `monitoring.googleapis.com` → 建立／重用 Pub/Sub 通知通道（自動佈建 `gcp-sa-monitoring-notification` 服務代理）→ 授予該服務代理主題 `roles/pubsub.publisher` → 冪等建立採 `REDUCE_SUM` 的詞元暴衝與 HTTP 429 風暴警報。
-- 當某個目標專案觸發 `open` 事件時，`billing-kill-switch-fn` 預設僅精準解除**該失控專案**的帳單（白名單保護、不誤殺其他正常專案），且絕不會在事件 `closed` 復原時二度拔電。
-
----
-
-### 步驟 6：補齊即時防爆配額（Quota）上限、切換 Antigravity 專案與完成提醒
-
-1. **【強烈建議】補齊即時防爆配額（Quota）上限、清理裸奔專案與確認自動掛鉤防線**：
-   - 向使用者整理完整的防線分工：**本機 `SessionStart` 開工自動 0-LLM 靜態成本掃描（0 風險靜默、有風險才提醒）** ＋ **本機 `PreToolUse` 即時安檢門（含危險設定與程式碼寫入把關）** ＋ **GCP `Vertex AI API` 配額（Quota）硬煞車** ＋ **雲端三層可選防護（官方 `Spend Cap` ／ `Cloud Monitoring` 1–3 分鐘脈搏斷電 ／ 90% 預算總兜底）**。
-   - 直接從 `check-env.mjs` 的 `quotaConsoleUrls` 列出各專案之配額直達網址（`https://console.cloud.google.com/iam-admin/quotas?project=<TARGET_PROJECT_ID>`），引導於 `Vertex AI API`（`aiplatform.googleapis.com`）調降每分鐘請求數或詞元數上限。
-   - 若 `check-env.mjs` 回報 `unprotectedBillingProjects` 非空，主動提醒使用者將使用中專案納入保護，或將閒置專案執行 `gcloud billing projects unlink <IDLE_PROJECT_ID>` 解除綁定。
-   - 告知使用者：本外掛已自動啟用本機 **`cost-guard` `SessionStart` 開工靜默成本掃描**與 **`PreToolUse` 即時費用掛鉤**，無須手動記指令即可在開工、寫碼與執行前攔截常見爆帳風險。
-2. **在 Antigravity 切換至 GCP 專案（隨用即付模式）**：
-   - 若在 **Antigravity CLI（`agy`）** 中原先使用個人訂閱登入，可先輸入 `/logout` 登出，再重新登入並切換至上述已受保護的 GCP 專案（或執行 `agy --project <PROJECT_ID>`）。
-   - 在 **Antigravity 2.0 桌面版與 IDE** 中，直接於專案選擇器選取受保護的 `<PROJECT_ID>` 即可，無須手動產生 API 金鑰。
-3. **安全復原提醒**：
-   - 若日後觸發 **Spend Cap 鎖定**：服務新請求會暫停但資料不刪除，下個月 1 號自動恢復；如需當月立刻恢復可透過 `spend-cap.mjs --lift` 解除。
-   - 若日後觸發 **脈搏斷電或 90% 熔斷**（`403 Billing disabled`）：確認原因已排除且確認額度／自費意願後，可透過下方「進階模式」恢復帳單並管理警報。
-
----
-
-### 進階模式：解除防護或重啟專案帳單（自費繼續執行）
-
-當使用者明確要求解除官方 `Spend Cap` 鎖定、暫停／刪除 `Cloud Monitoring` 脈搏斷電、或重啟專案帳單並取消 90% 熔斷（改為自費執行）時，依以下步驟執行：
-
-1. **執行預檢取得受保護與可用專案清單**：
-   執行 `node skills/setup-guard/scripts/check-env.mjs`（若受沙盒阻擋則以非沙盒模式重檢），取得 `killSwitchProtectedProjects`、`billingAccountProjects`、`accessibleProjects`、`billingAccountId`、`openBillingAccounts` 與 `currentProject`。合併專案清單作為多選候選（優先列出 `killSwitchProtectedProjects`）。
-
-2. **【強制詢問】確認解除類型、多選目標專案與自費風險**：
-   - 呼叫 `ask_question` 讓使用者多選目標專案（`"is_multi_select": true`）、選擇欲執行的解除項目（可複選），並**強制附上自費風險確認單選題**：
-   ```json
-   {
-     "questions": [
-       {
-         "question": "請選擇要解除保護或重啟帳單的 Google Cloud 專案",
-         "is_multi_select": true,
-         "options": [
-           "<PROJECT_ID_1>",
-           "<PROJECT_ID_2>"
-         ]
-       },
-       {
-         "question": "請選擇要執行的解除或復原動作（可複選）：",
-         "is_multi_select": true,
-         "options": [
-           "(Recommended) 重啟專案帳單並取消 90% 雲端熔斷保護（自費繼續執行）",
-           "解除 Google 官方原生 Spend Cap 當月鎖定（將 inputState 設為 AWAITING_NEXT_PERIOD）",
-           "暫停或刪除 Cloud Monitoring 1–3 分鐘脈搏斷電警報（避免合法重度批次誤拔帳單）"
-         ]
-       },
-       {
-         "question": "請確認您已知悉：解除保護或重新連結帳單後，所選專案若超過剩餘抵免額將直接由綁定帳單帳戶自費扣款，是否繼續執行？",
-         "is_multi_select": false,
-         "options": [
-           "(Recommended) 確認已知悉自費風險，立即執行上述解除／復原動作",
-           "取消操作，維持現有雲端防刷卡保護"
-         ]
-       }
-     ]
-   }
+#### 5C. 執行「1. 使用這個 skills 進行全面設定」（若勾選）
+1. **啟用 Agent Platform 必要 API 與對齊本機設定**（對每個目標專案執行）：
+   ```bash
+   gcloud config set project <PRIMARY_PROJECT_ID>
+   gcloud services enable aiplatform.googleapis.com cloudaicompanion.googleapis.com generativelanguage.googleapis.com agentregistry.googleapis.com geminicloudassist.googleapis.com --project=<TARGET_PROJECT_ID>
    ```
-   （若 `billingAccountId` 為空且 `openBillingAccounts` 有超過 1 個開放帳單帳戶，請於同一批加入帳單帳戶單選題。）
+   （若 `adc_missing` 或 `adc_mismatch`，引導執行 `gcloud auth application-default login --project=<PRIMARY_PROJECT_ID>`。）
+2. **部署官方原生 `Spend Cap`**（若勾選）：
+   ```bash
+   node skills/setup-guard/scripts/spend-cap.mjs --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2> --services=<vertex-ai,...> --amount=<USER_AMOUNT>
+   ```
+   （檢視狀態用 `--list`；解除當月鎖定用 `--lift`；徹底移除用 `--delete --force-lift-first`。）
+3. **部署熔斷函式（`billing-kill-switch-fn`）與 90% 共用預算**（勾選 90% 熔斷或脈搏斷電任一項即須部署）：
+   - 有勾選 90% 預算熔斷：
+     ```bash
+     node skills/setup-guard/scripts/setup-killswitch.mjs --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2> --control-project=<CONTROL_PROJECT_ID> --amount=<USER_AMOUNT> --period=<custom|month>
+     ```
+   - 僅勾選脈搏斷電、未勾選 90% 預算：
+     ```bash
+     node skills/setup-guard/scripts/setup-killswitch.mjs --deploy-function-only --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2> --control-project=<CONTROL_PROJECT_ID>
+     ```
+   - 安全演練驗證（不拔除帳單）：
+     ```bash
+     node skills/setup-guard/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<P1>,<P2> --dry-run-test
+     ```
+4. **部署 `Cloud Monitoring` 1–3 分鐘脈搏斷電**（若勾選，完成函式部署後執行）：
+   ```bash
+   node skills/setup-guard/scripts/monitoring-guard.mjs --target-projects=<P1>,<P2> --control-project=<CONTROL_PROJECT_ID> --token-threshold=<2000000> --rate-limit-threshold=<50>
+   ```
+   （暫停用 `--disable`、重啟用 `--enable`、刪除用 `--delete`。）
+5. **執行解除既有防護**（僅於使用者確認自費風險後執行）：
+   - 解除 Spend Cap：`spend-cap.mjs --lift --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2>`
+   - 暫停／刪除脈搏斷電：`monitoring-guard.mjs --disable --target-projects=<P1>,<P2>`（或 `--delete`）
+   - 重啟帳單並取消 90% 熔斷：`setup-killswitch.mjs --resume-billing --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2> --control-project=<CONTROL_PROJECT_ID>`
 
-3. **依確認結果執行對應復原腳本**：
-   - 若使用者選擇取消操作，立即停止並維持現有保護。
-   - **解除官方 `Spend Cap` 鎖定**（當月恢復服務，通常約 1 小時內生效，下個曆月自動重啟上限）：
-     ```bash
-     node skills/setup-guard/scripts/spend-cap.mjs --lift --target-projects=<PROJECT_1>,<PROJECT_2> --billing-account=<BILLING_ACCOUNT_ID>
-     ```
-     （若要徹底移除而非僅當月解除，改用 `--delete --force-lift-first`。）
-   - **暫停或刪除 `Cloud Monitoring` 脈搏斷電警報**（暫停用 `--disable`，刪除用 `--delete`）：
-     ```bash
-     node skills/setup-guard/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
-     ```
-   - **重啟指定專案帳單並取消 90% 熔斷**（先撤銷拔電 IAM 再重連帳單，並精準更新／刪除預算與熔斷函式）：
-     ```bash
-     node skills/setup-guard/scripts/setup-killswitch.mjs --resume-billing --target-projects=<PROJECT_1>,<PROJECT_2> --control-project=<CONTROL_PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
-     ```
-     （若 `billingAccountId` 為空且本機僅有一個開放中的帳單帳戶，請省略 `--billing-account` 旗標由腳本自動偵測，切勿傳入空的 `--billing-account=`。）
+---
+
+### 步驟 6：補齊配額上限、費用異常偵測、切換專案與完成提醒
+1. **Vertex AI 配額硬煞車（RPM / TPM）**：列出 `check-env.mjs` 的 `quotaConsoleUrls`，引導於 Console 篩選 `aiplatform.googleapis.com` 調降每分鐘請求與詞元上限（CLI `gcloud quotas` 指令見 [`references/billing-guard.md`](references/billing-guard.md)）。
+2. **費用異常偵測（Cost Anomaly Detection）**：列出 `anomalyConsoleUrl`（`https://console.cloud.google.com/billing/<BILLING_ACCOUNT_ID>/anomalies`），引導檢查「各服務（早期信號）」之 Vertex AI / Gemini API 異常（20–40 分鐘）並於 `Manage anomalies` 確認通知開啟。
+3. **應用程式層級護欄**：提醒於評估／批次腳本落實最大酬載檢查（追蹤檔 `<= 100 KB`、單工具 `<= 24,000` 字元）、嚴格重試上限（`<= 3` 次＋有上限指數退避），並禁止重試 `400`/`401`/`403`/`BILLING_DISABLED`/硬配額等不可重試限制。
+4. **裸奔專案與 Antigravity 切換**：若 `unprotectedBillingProjects` 非空，提醒納管或於本流程選擇「3. 斷開專案」；`agy` CLI 可用 `/logout` 或 `agy --project <PROJECT_ID>` 切換，Antigravity 2.0 桌面版／IDE 直接於專案選擇器選取受保護專案即可。

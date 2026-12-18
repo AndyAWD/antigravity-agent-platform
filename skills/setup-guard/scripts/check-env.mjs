@@ -11,6 +11,7 @@ import {
   summarizeGcloudError
 } from './gcloud-utils.mjs';
 import {
+  buildBillingAnomaliesConsoleUrl,
   buildVertexQuotaConsoleUrl,
   computeUnprotectedBillingProjects
 } from '../../../scripts/cost-guard-policy.mjs';
@@ -20,7 +21,7 @@ import { parseProjectGuardLabels } from './project-labels.mjs';
  * 跨平台環境預檢腳本 (Check Environment)
  * 檢查 gcloud、沙盒/權限狀態、網路連線、登入狀態、ADC 憑證、GCP 專案與帳單狀態
  */
-export function checkEnv({ targetProject = '', deps = {} } = {}) {
+export function checkEnv({ targetProject = '', billingAccountId = '', deps = {} } = {}) {
   const platform = deps.platform ?? os.platform(); // 'win32', 'darwin', 'linux'
   const env = deps.env ?? process.env;
   const homedir = deps.homedir ?? os.homedir();
@@ -30,6 +31,9 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
   const isWin = platform === 'win32';
   const isMac = platform === 'darwin';
   const pathMod = isWin ? path.win32 : path.posix;
+  const requestedBillingAccountId = String(billingAccountId || '')
+    .trim()
+    .replace(/^billingAccounts\//, '');
 
   const detected = detectGcloud({ platform, env, homedir, fsImpl, execSyncImpl });
 
@@ -53,24 +57,27 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     adcAccessBlocked: false,
     networkBlocked: false,
     billingEnabled: false,
-    billingAccountId: '',
+    billingAccountId: requestedBillingAccountId,
+    selectedBillingAccountId: requestedBillingAccountId,
     billingAccountDisplayName: '',
     billingCurrency: '',
     openBillingAccounts: [],
     billingAccountProjects: [],
     accessibleProjects: [],
+    unlinkedProjects: [],
     killSwitchFunctionDeployed: false,
     killSwitchProtectedProjects: [],
     protectedProjects: [],
     projectGuardStatus: {},
     unprotectedBillingProjects: [],
     quotaConsoleUrls: {},
+    anomalyConsoleUrl: '',
     killSwitchSourceHash: '',
     checkWarnings: [],
     creditCheckNote:
-      'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。設定 90% 預算警報前，必須先使用 ask_question 多選確認目標 Google Cloud 專案，並詢問使用者目前剩餘可用抵免額總額與計算區間 (custom/month)。',
+      'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。請依三段式流程：先單選帳單帳戶、再多選欲執行的帳單操作（全面設定／連線專案／斷開專案），設定 90% 預算或 Spend Cap 前須詢問使用者自訂金額，嚴禁硬編碼預設金額。',
     costGuardReminder:
-      '雲端防護支援三層自由組合：官方原生 Spend Cap（數分鐘暫停指定服務新請求）、Cloud Monitoring 脈搏斷電（1–3 分鐘詞元／429 暴衝拔除專案帳單）與 90% 預算熔斷（跨日全服務兜底）；另請搭配 quotaConsoleUrls 調降 Vertex AI API 每分鐘配額與清理未保護專案帳單，本機並已自動啟用 SessionStart 靜默成本掃描與 PreToolUse 費用安檢門。',
+      '雲端防護支援三層自由組合：官方原生 Spend Cap（數分鐘暫停指定服務新請求；不中斷進行中請求且有短暫回報延遲，建議預留安全緩衝）、Cloud Monitoring 脈搏斷電（1–3 分鐘詞元／429 暴衝拔除專案帳單）與 90% 預算熔斷（跨日全服務兜底）；另請搭配 quotaConsoleUrls 調降 Vertex AI API 每分鐘請求／詞元配額上限、檢視 anomalyConsoleUrl 確認費用異常偵測與通知已啟用並清理未保護專案帳單，本機並已自動啟用 SessionStart 靜默成本掃描與 PreToolUse 費用安檢門。',
     recommendation: ''
   };
 
@@ -138,49 +145,11 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
         try {
           const billingProj = JSON.parse(billingProjRaw);
           result.billingEnabled = Boolean(billingProj.billingEnabled);
-          if (billingProj.billingAccountName) {
+          if (billingProj.billingAccountName && !requestedBillingAccountId) {
             result.billingAccountId = billingProj.billingAccountName.replace('billingAccounts/', '');
           }
         } catch (e) {
           result.checkWarnings.push(`解析專案 (${result.currentProject}) 帳單回應失敗`);
-        }
-      }
-
-      if (result.billingAccountId) {
-        const billingAccRaw = runGcloudQuery(
-          `${gCmd} billing accounts describe ${result.billingAccountId} --format=json`,
-          `查詢帳單帳戶 (${result.billingAccountId}) 資訊`,
-          { checkNetwork: true }
-        );
-        if (billingAccRaw !== null) {
-          try {
-            const billingAcc = JSON.parse(billingAccRaw);
-            result.billingCurrency = billingAcc.currencyCode || '';
-            result.billingAccountDisplayName = billingAcc.displayName || '';
-          } catch (e) {
-            result.checkWarnings.push(`解析帳單帳戶 (${result.billingAccountId}) 回應失敗`);
-          }
-        }
-
-        if (!result.networkBlocked) {
-          const billingProjectsRaw = runGcloudQuery(
-            `${gCmd} billing projects list --billing-account=${result.billingAccountId} --format=json`,
-            `查詢帳單帳戶 (${result.billingAccountId}) 關聯專案`,
-            { checkNetwork: true }
-          );
-          if (billingProjectsRaw && billingProjectsRaw.trim()) {
-            try {
-              const items = JSON.parse(billingProjectsRaw);
-              if (Array.isArray(items)) {
-                result.billingAccountProjects = items
-                  .filter((item) => item && item.projectId && item.billingEnabled !== false)
-                  .map((item) => ({
-                    projectId: item.projectId,
-                    billingEnabled: Boolean(item.billingEnabled)
-                  }));
-              }
-            } catch (e) {}
-          }
         }
       }
 
@@ -219,60 +188,101 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
       }
     }
 
-    if (
-      result.authenticatedAccount &&
-      result.billingAccountProjects.length === 0 &&
-      !result.networkBlocked &&
-      !result.configAccessBlocked
-    ) {
-      const accessibleRaw = runGcloudQuery(
-        `${gCmd} projects list --limit=50 --format="json(projectId,name,projectNumber,labels)"`,
-        '查詢可存取 GCP 專案清單',
+    // 2.2 一律查詢所有開放中的帳單帳戶（供第一次對話單選帳單帳戶使用）
+    if (result.authenticatedAccount && !result.networkBlocked && !result.configAccessBlocked) {
+      const openAccountsRaw = runGcloudQuery(
+        `${gCmd} billing accounts list --filter="open=true" --format=json`,
+        '查詢可用帳單帳戶清單',
         { checkNetwork: true }
       );
-      if (accessibleRaw && accessibleRaw.trim()) {
+      if (openAccountsRaw && openAccountsRaw.trim()) {
         try {
-          const items = JSON.parse(accessibleRaw);
+          const items = JSON.parse(openAccountsRaw);
           if (Array.isArray(items)) {
-            projectsListFetched = true;
-            for (const item of items) {
-              if (item && item.projectId && item.labels && typeof item.labels === 'object') {
-                rawProjectLabelsById.set(item.projectId, item.labels);
-              }
-            }
-            result.accessibleProjects = items
-              .filter((item) => item && item.projectId)
+            result.openBillingAccounts = items
+              .filter((item) => item && item.name)
               .map((item) => ({
-                projectId: item.projectId,
-                name: item.name || item.projectId,
-                projectNumber: item.projectNumber ? String(item.projectNumber) : ''
+                accountId: String(item.name).replace('billingAccounts/', ''),
+                displayName: item.displayName || '',
+                currencyCode: item.currencyCode || ''
               }));
           }
         } catch (e) {}
       }
     }
 
-    // 2.5 查詢 GCP 專案層級防護標籤（agy_managed / agy_spend_cap / agy_pulse_guard / agy_budget_guard）
-    const needsLabelScan =
-      result.billingAccountProjects.length > 0 ||
-      Boolean(result.currentProject) ||
-      result.killSwitchProtectedProjects.length > 0;
+    // 決定本次要檢視的目標帳單帳戶（顯式 --billing-account > 目前專案帳單帳戶 > 唯一開放帳單帳戶）
+    const activeBillingAccountId =
+      requestedBillingAccountId ||
+      result.billingAccountId ||
+      (result.openBillingAccounts.length === 1 ? result.openBillingAccounts[0].accountId : '');
+    result.selectedBillingAccountId = activeBillingAccountId;
+    if (requestedBillingAccountId) {
+      result.billingAccountId = requestedBillingAccountId;
+    }
 
+    // 2.3 查詢目標帳單帳戶詳細資訊（幣別、顯示名稱）與已連線專案清單
     if (
-      !projectsListFetched &&
-      needsLabelScan &&
+      activeBillingAccountId &&
       result.authenticatedAccount &&
       !result.networkBlocked &&
       !result.configAccessBlocked
     ) {
-      const projectLabelsRaw = runGcloudQuery(
-        `${gCmd} projects list --limit=200 --format="json(projectId,labels)"`,
-        '查詢 GCP 專案防護標籤',
+      const matchedOpen = result.openBillingAccounts.find((a) => a.accountId === activeBillingAccountId);
+      if (matchedOpen) {
+        result.billingCurrency = matchedOpen.currencyCode || '';
+        result.billingAccountDisplayName = matchedOpen.displayName || '';
+      }
+
+      if (!result.billingCurrency || !result.billingAccountDisplayName) {
+        const billingAccRaw = runGcloudQuery(
+          `${gCmd} billing accounts describe ${activeBillingAccountId} --format=json`,
+          `查詢帳單帳戶 (${activeBillingAccountId}) 資訊`,
+          { checkNetwork: true }
+        );
+        if (billingAccRaw !== null) {
+          try {
+            const billingAcc = JSON.parse(billingAccRaw);
+            result.billingCurrency = billingAcc.currencyCode || result.billingCurrency;
+            result.billingAccountDisplayName = billingAcc.displayName || result.billingAccountDisplayName;
+          } catch (e) {
+            result.checkWarnings.push(`解析帳單帳戶 (${activeBillingAccountId}) 回應失敗`);
+          }
+        }
+      }
+
+      if (!result.networkBlocked) {
+        const billingProjectsRaw = runGcloudQuery(
+          `${gCmd} billing projects list --billing-account=${activeBillingAccountId} --format=json`,
+          `查詢帳單帳戶 (${activeBillingAccountId}) 關聯專案`,
+          { checkNetwork: true }
+        );
+        if (billingProjectsRaw && billingProjectsRaw.trim()) {
+          try {
+            const items = JSON.parse(billingProjectsRaw);
+            if (Array.isArray(items)) {
+              result.billingAccountProjects = items
+                .filter((item) => item && item.projectId && item.billingEnabled !== false)
+                .map((item) => ({
+                  projectId: item.projectId,
+                  billingEnabled: Boolean(item.billingEnabled)
+                }));
+            }
+          } catch (e) {}
+        }
+      }
+    }
+
+    // 2.4 一律查詢可存取之 GCP 專案清單與專案層級防護標籤（供選項 2 連線未連結專案與防護狀態判讀使用）
+    if (result.authenticatedAccount && !result.networkBlocked && !result.configAccessBlocked) {
+      const accessibleRaw = runGcloudQuery(
+        `${gCmd} projects list --limit=200 --format="json(projectId,name,projectNumber,labels)"`,
+        '查詢可存取 GCP 專案與防護標籤清單',
         { checkNetwork: true }
       );
-      if (projectLabelsRaw && projectLabelsRaw.trim()) {
+      if (accessibleRaw && accessibleRaw.trim()) {
         try {
-          const items = JSON.parse(projectLabelsRaw);
+          const items = JSON.parse(accessibleRaw);
           if (Array.isArray(items)) {
             projectsListFetched = true;
             for (const item of items) {
@@ -283,6 +293,13 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
                 );
               }
             }
+            result.accessibleProjects = items
+              .filter((item) => item && item.projectId)
+              .map((item) => ({
+                projectId: item.projectId,
+                name: item.name || item.projectId,
+                projectNumber: item.projectNumber ? String(item.projectNumber) : ''
+              }));
           }
         } catch (e) {}
       }
@@ -314,33 +331,6 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
             } catch (e) {}
           }
         }
-      }
-    }
-
-    if (
-      result.authenticatedAccount &&
-      !result.billingAccountId &&
-      !result.networkBlocked &&
-      !result.configAccessBlocked
-    ) {
-      const openAccountsRaw = runGcloudQuery(
-        `${gCmd} billing accounts list --filter="open=true" --format=json`,
-        '查詢可用帳單帳戶清單',
-        { checkNetwork: true }
-      );
-      if (openAccountsRaw && openAccountsRaw.trim()) {
-        try {
-          const items = JSON.parse(openAccountsRaw);
-          if (Array.isArray(items)) {
-            result.openBillingAccounts = items
-              .filter((item) => item && item.name)
-              .map((item) => ({
-                accountId: String(item.name).replace('billingAccounts/', ''),
-                displayName: item.displayName || '',
-                currencyCode: item.currencyCode || ''
-              }));
-          }
-        } catch (e) {}
       }
     }
   }
@@ -461,6 +451,19 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
     result.quotaConsoleUrls[pid] = buildVertexQuotaConsoleUrl(pid);
   }
 
+  const linkedProjectIds = new Set(
+    result.billingAccountProjects.map((item) => item?.projectId).filter(Boolean)
+  );
+  result.unlinkedProjects = result.accessibleProjects.filter(
+    (item) => item?.projectId && !linkedProjectIds.has(item.projectId)
+  );
+
+  const effectiveBillingAccountForUrl =
+    result.selectedBillingAccountId ||
+    result.billingAccountId ||
+    (result.openBillingAccounts.length === 1 ? result.openBillingAccounts[0].accountId : '');
+  result.anomalyConsoleUrl = buildBillingAnomaliesConsoleUrl(effectiveBillingAccountForUrl);
+
   // 4. 決定狀態碼與診斷建議
   const versionLabel = result.gcloudVersion ? `（${result.gcloudVersion}）` : '';
 
@@ -510,7 +513,10 @@ export function checkEnv({ targetProject = '', deps = {} } = {}) {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('check-env.mjs')) {
-  const projArg = process.argv.slice(2).find((a) => a.startsWith('--project='));
-  const targetProject = projArg ? projArg.split('=')[1] : '';
-  console.log(JSON.stringify(checkEnv({ targetProject }), null, 2));
+  const argv = process.argv.slice(2);
+  const projArg = argv.find((a) => a.startsWith('--project='));
+  const baArg = argv.find((a) => a.startsWith('--billing-account='));
+  const targetProject = projArg ? projArg.slice('--project='.length) : '';
+  const billingAccountId = baArg ? baArg.slice('--billing-account='.length) : '';
+  console.log(JSON.stringify(checkEnv({ targetProject, billingAccountId }), null, 2));
 }

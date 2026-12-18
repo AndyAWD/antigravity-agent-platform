@@ -11,12 +11,13 @@
 
 | 防線層級 | 元件 | 反應時間 | 覆蓋範圍 | 觸發後動作 | 主要限制與注意事項 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **本機 1：開工自動靜默掃描** | `hooks.json` (`SessionStart`) ＋ `scripts/cost-audit.mjs` | **對話啟動時自動執行** | 既有專案內 6 大類成本地雷（超肥追蹤檔、託管評估、無上限工具傾倒、常駐部署、高單價 API、未 mock 測試） | 0 風險完全靜默；有風險時注入精簡清單提醒 | 純靜態啟發式比對，含時間預算上限防止大型儲存庫卡頓 |
-| **本機 2：事前安檢門** | `hooks.json` (`PreToolUse`) ＋ `scripts/cost-guard-hook.mjs` | **0 秒（送出／寫檔前）** | 常駐部署、無上限 `bq`、超肥追蹤檔、高單價 AI API、`>=3` 次 429 斷路、危險設定與程式碼寫入 | `deny` 或 `force_ask` | 僅攔截經由 Antigravity 執行之工具呼叫 |
-| **雲端 0：配額硬煞車** | `check-env.mjs`（`quotaConsoleUrls`）＋ GCP Quota | **0 毫秒（超限拒收）** | `Vertex AI API` 每分鐘請求／詞元數 | 回傳 `429` 不計費 | 需至 GCP Console 依需求手動下調每分鐘上限 |
-| **雲端 A（快警報 2）：官方原生消費上限** | `spend-cap.mjs`（Cloud Billing Budgets REST API v1） | **數分鐘內**（快速毛額估算，非零毫秒） | 單專案 × 單服務（Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions） | 自動暫停該服務新請求，**不刪資料、不影響其他服務**，每月自動重置 | 僅支援 4 服務、僅月週期、僅 Google 直營標準帳單帳戶（不含經銷商帳戶）；觸發後 `ENFORCED` 狀態鎖定不可直接改金額 |
+| **本機 1：開工自動靜默掃描** | `hooks.json` (`SessionStart`) ＋ `scripts/cost-audit.mjs` | **對話啟動時自動執行** | 既有專案內成本地雷（超肥追蹤檔、託管評估、過高重試／QPS／併發、無上限重試迴圈與不可重試錯誤重試、無上限工具傾倒、常駐部署、高單價 API、未 mock 測試） | 0 風險完全靜默；有風險時注入精簡清單提醒 | 純靜態啟發式比對，含時間預算上限防止大型儲存庫卡頓 |
+| **本機 2：事前安檢門** | `hooks.json` (`PreToolUse`) ＋ `scripts/cost-guard-hook.mjs` | **0 秒（送出／寫檔前）** | 常駐部署、無上限 `bq`、超肥追蹤檔、高單價 AI API、`>=3` 次 429 斷路、評估過高 QPS／併發／重試、危險設定與無上限重試程式碼寫入 | `deny` 或 `force_ask` | 僅攔截經由 Antigravity 執行之工具呼叫 |
+| **雲端 0：配額硬煞車** | `check-env.mjs`（`quotaConsoleUrls`）＋ GCP Quota / Cloud Quotas | **0 毫秒（超限拒收）** | `Vertex AI API`（`aiplatform.googleapis.com`）每分鐘請求數（RPM）與每分鐘詞元數（TPM） | 回傳 `429` 不計費 | 需至 GCP Console 或以 `gcloud quotas preferences create` 下調上限；執行端不得對硬配額上限無限重試 |
+| **雲端 A（快警報 2）：官方原生消費上限** | `spend-cap.mjs`（Cloud Billing Budgets REST API v1） | **數分鐘內**（快速毛額估算，非零毫秒） | 單專案 × 單服務（Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions） | 預估毛額達 100% 時自動暫停該服務新請求，**不刪資料、不影響其他服務**，每月自動重置 | 僅支援 4 服務、僅月週期、僅 Google 直營標準帳單帳戶；**不會中斷進行中請求（in-flight requests）且有短暫用量回報延遲，建議設於可承受上限以下預留緩衝**；觸發後 `ENFORCED` 狀態鎖定不可直接改金額 |
 | **雲端 B（快警報 1）：1–3 分鐘脈搏斷電** | `monitoring-guard.mjs` ＋ `billing-kill-switch-fn` | **1–3 分鐘** | 目標專案之 Vertex AI 詞元暴衝 ＋ HTTP `429` 風暴 | 發布 Monitoring v1.2 `open` 事件至 Pub/Sub，精準拔除**該失控專案**帳單 | 正常重度合法批次可能觸發誤拔（可隨時 `--disable`）；Alerting Policy 官方預告最快 2027/09/01 起微額計費 |
 | **雲端 C（慢警報兜底）：90% 抵免額熔斷** | `setup-killswitch.mjs` ＋ `billing-kill-switch-fn` | 數十分鐘至數小時 | **多專案共用抵免額池 ＋ 全部 GCP 服務**（支援 `custom` 起算日或 `month`） | 批次解除全部受保護專案帳單關聯（控制專案壓軸解綁） | 具計費遙測延遲，不防短時間瞬爆 |
+| **雲端 D（異常偵測預警）：費用異常偵測** | `check-env.mjs`（`anomalyConsoleUrl`）＋ Cloud Billing Anomalies | **20–40 分鐘**（AI 早期異常）／每日（標準異常） | 帳單帳戶下全專案異常支出暴增（AI 早期異常涵蓋 Vertex AI 與 Gemini API） | 寄送電子郵件或推播至 Pub/Sub 並提供根因分析（RCA） | 僅做早期告警，不會自動停用帳單（若將 Pub/Sub 串接至 `billing-kill-switch`，函式預設僅記錄日誌不誤拔帳單） |
 
 > ⚠️ **重要澄清：切勿依賴預付卡、虛擬卡或故意讓信用卡扣款失敗作為費用上限**
 > Google Cloud 自助帳單採事後扣款（Postpay），官方不支援預付卡與虛擬卡。即使帳單因扣款失敗遭暫停，已產生的超額費用仍屬於待清償欠款，且可能導致雲端資源於約 30 天後遭刪除並影響 Google 付款設定檔。請務必使用本外掛提供的官方 `Spend Cap`、配額上限、`Cloud Monitoring` 脈搏斷電與 90% 預算熔斷。
@@ -38,11 +39,45 @@
 
 ### 2.2 API 結構與官方硬性限制
 * **單專案 × 單服務 × 月週期**：每筆 Spend Cap 預算只能指定 1 個專案（`projects/<PROJECT_NUMBER>`）、1 個符合資格服務、`calendarPeriod: "MONTH"`、`creditTypesTreatment: "EXCLUDE_ALL_CREDITS"`（扣除抵免額前之毛額估算），以及精確 3 條 `CURRENT_SPEND` 門檻（`0.5`、`0.8`、`1.0`），並啟用 `enableProjectLevelRecipients: true`（不可附帶 `pubsubTopic`）。
+* **進行中請求與用量回報延遲（安全緩衝原則）**：Spend Cap 達預估毛額 100% 時會暫停**新請求**，但**不會中斷已經開始執行的請求（in-flight requests）**，且用量回報仍可能有短暫延遲；因此請將月上限設在可接受最高金額以下（例如留 15%–20% 安全緩衝），並同時搭配配額硬煞車與應用程式重試上限。
 * **多專案或多服務自動展開**：執行 `spend-cap.mjs --target-projects=p1,p2 --services=vertex-ai,gemini-api --amount=500` 時，腳本會自動為每個 `(專案, 服務)` 組合冪等建立或更新對應的獨立 Spend Cap。
 * **`ENFORCED` 鎖定與解除規則**：
   * 當上限觸發且 `spendCap.outputState === "ENFORCED"` 時，API 禁止直接修改金額或刪除（會回傳 `FAILED_PRECONDITION`）。
   * 必須先發送 `PATCH ...?updateMask=spendCap.inputState` 將 `spendCap.inputState` 設為 `"AWAITING_NEXT_PERIOD"`（可執行 `spend-cap.mjs --lift` 一鍵完成；若要同時調高金額可加 `--force-lift-first`）。
   * 解除後當月剩餘期間恢復服務（依官方文件通常約 1 小時內完全生效），下個曆月自動恢復上限監控。
+
+---
+
+## 2.5 雲端 0 與雲端 D：Vertex AI 配額上限（Quota）與費用異常偵測（Cost Anomaly Detection）
+
+### A. 調降 Vertex AI 服務配額上限（RPM / TPM 即時硬煞車）
+當需要比預算更嚴格的即時用量上限時，應將 `Vertex AI API`（`aiplatform.googleapis.com`）的每分鐘請求數（RPM）與每分鐘詞元數（TPM）下調至個人或團隊可承受範圍：
+1. **Google Cloud Console 路徑**：開啟 `check-env.mjs` 提供的 `quotaConsoleUrls`（`https://console.cloud.google.com/iam-admin/quotas?project=<PROJECT_ID>`）→ 在篩選列選擇 **Service: `aiplatform.googleapis.com`** → 搜尋每分鐘請求或詞元配額（例如 `generate_content_requests_per_minute` 或對應模型配額）→ 勾選後點選 **Edit Quotas** 調低上限。
+2. **透過 `gcloud quotas` 指令（Cloud Quotas API）查詢與調降**：
+   ```bash
+   gcloud services enable cloudquotas.googleapis.com --project=<PROJECT_ID>
+   gcloud quotas info list --service=aiplatform.googleapis.com --project=<PROJECT_ID>
+   gcloud quotas preferences create \
+     --service=aiplatform.googleapis.com \
+     --quota-id=<QUOTA_ID> \
+     --preferred-value=<LOWER_LIMIT> \
+     --dimensions=region=<REGION> \
+     --allow-high-percentage-quota-decrease \
+     --project=<PROJECT_ID>
+   ```
+   （調降配額屬於減少上限操作，通常會立即生效；需具備 `Quota Administrator` 或 `Cloud Quotas Admin` 權限。）
+
+### B. 啟用並檢視 Cloud Billing 費用異常偵測（Cost Anomaly Detection）
+1. **儀表板直達網址**：開啟 `check-env.mjs` 輸出的 `anomalyConsoleUrl`（`https://console.cloud.google.com/billing/<BILLING_ACCOUNT_ID>/anomalies`），或於 Console 導覽至 **帳單（Billing）> 費用管理（Cost management）> 異常狀況（Anomalies）**。
+2. **確認通知已啟用**：點選右上角 **`Manage anomalies`（管理異常狀況）**，確認電子郵件警報通知（預設寄給 Billing Account Administrator）保持開啟，並可依需求調整費用落差金額（Cost impact）與偏差百分比（Deviation percentage）門檻或串接 Pub/Sub 通知（Slack／Chat）。
+3. **AI 工作負載早期異常（Early Anomalies）**：於儀表板的「各服務（早期信號）」檢視 Vertex AI 與 Gemini API 在用量產生後約 20–40 分鐘內的近即時預估費用異常。
+4. **若將異常 Pub/Sub 串接至 `billing-kill-switch`**：`cloud-function/index.js` 會明確辨識 `anomalyName` 欄位，僅記錄 `[SAFE] [billing_anomaly]` 資訊日誌，**不會誤觸拔除專案帳單**。
+
+### C. 應用程式與評估管線層級防爆守則（Application-Level Safeguards）
+在執行任何評估管線（evaluation pipeline）或批次模型呼叫前，必須確認程式本身具備以下三項護欄（本外掛之 `SessionStart` 與 `PreToolUse` 掛鉤會自動掃描把關）：
+1. **最大酬載大小檢查**：單筆追蹤檔建議 `<= 100 KB`，單一工具回傳建議 `<= 24,000` 字元並使用緊湊 JSON（停用 `indent=2`）。
+2. **嚴格重試上限與有上限指數退避（Bounded Exponential Backoff）**：重試次數上限建議 `<= 3` 次（例如 `stop=stop_after_attempt(3)` 搭配 `wait_exponential(min=1, max=30)`），嚴禁無上限 `while True` 重試迴圈或缺少 `stop=` 之 `@retry`。
+3. **禁止重試不可重試限制（Avoid Retries on Non-Retriable Limits）**：`HTTP 400`（`InvalidArgument`／酬載超限）、`HTTP 401`/`403`（`PermissionDenied`、`BILLING_DISABLED`、`Spend Cap` 鎖定）及硬配額上限皆屬不可重試限制，必須立即 fail-fast 中止而非重試。
 
 ---
 
@@ -105,10 +140,26 @@
 node skills/setup-guard/scripts/setup-killswitch.mjs --control-project=<CONTROL_PROJECT_ID> --target-projects=<TARGET_PROJECT_1>,<TARGET_PROJECT_2> --dry-run-test
 ```
 
-### 緊急手動熔斷（立刻止血）
-```bash
-gcloud billing projects unlink <TARGET_PROJECT_ID>
-```
+### 緊急手動熔斷與帳單專案連線／斷開指令（`billing-projects.mjs`）
+* **檢視指定帳單帳戶的已連線與尚未連線專案**：
+  ```bash
+  node skills/setup-guard/scripts/billing-projects.mjs --list --billing-account=<BILLING_ACCOUNT_ID>
+  ```
+* **批次連線指定專案至帳單帳戶**：
+  ```bash
+  node skills/setup-guard/scripts/billing-projects.mjs --link --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<PROJECT_1>,<PROJECT_2>
+  ```
+* **批次斷開專案與帳單帳戶（可選 `--cleanup-guards` 同步清理既有 Spend Cap、脈搏警報與 90% 預算過濾／IAM）**：
+  ```bash
+  # 僅斷開帳單連結（保留既有設定）
+  node skills/setup-guard/scripts/billing-projects.mjs --unlink --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<PROJECT_1>,<PROJECT_2>
+  # 斷開帳單並同步清理原防刷卡保護設定（控制專案會壓軸斷開）
+  node skills/setup-guard/scripts/billing-projects.mjs --unlink --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<PROJECT_1>,<PROJECT_2> --cleanup-guards --control-project=<CONTROL_PROJECT_ID>
+  ```
+* **單專案快速緊急止血**：
+  ```bash
+  gcloud billing projects unlink <TARGET_PROJECT_ID>
+  ```
 
 ### 復原與解除防護指令
 * **解除官方原生 `Spend Cap` 當月鎖定**（設為 `AWAITING_NEXT_PERIOD`，下月自動重啟）：
