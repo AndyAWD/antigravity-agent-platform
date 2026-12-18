@@ -3,13 +3,26 @@ import assert from 'node:assert/strict';
 import {
   PROJECT_LABEL_KEYS,
   PROJECT_LABEL_VALUES,
+  RESOURCE_MANAGER_API_BASE,
   buildGuardLabelUpdates,
   deriveSpendCapLabelState,
   formatUpdateLabelsArg,
   parseProjectGuardLabels,
   syncProjectGuardLabels,
+  syncProjectGuardLabelsAsync,
   validateProjectLabelUpdates
 } from '../skills/setup-guard/scripts/project-labels.mjs';
+
+function createMockFetchResponse({ ok = true, status = 200, body = {} } = {}) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    ok,
+    status,
+    async text() {
+      return text;
+    }
+  };
+}
 
 test('buildGuardLabelUpdates 與 validateProjectLabelUpdates: 應嚴格區分三層允許狀態值並拒絕跨層誤用', () => {
   assert.deepEqual(buildGuardLabelUpdates({ spendCap: 'active' }), {
@@ -44,58 +57,127 @@ test('buildGuardLabelUpdates 與 validateProjectLabelUpdates: 應嚴格區分三
   assert.equal(PROJECT_LABEL_KEYS.managed, 'agy_managed');
 });
 
-test('formatUpdateLabelsArg 與 syncProjectGuardLabels: 應確定性排序參數、阻擋非法專案 ID 並於權限失敗時非阻斷降級', () => {
+test('formatUpdateLabelsArg 與 syncProjectGuardLabelsAsync: 應經 REST API v3 先讀後合併保留既有自訂標籤、處理 LRO 並於權限失敗時非阻斷降級', async () => {
   assert.equal(
     formatUpdateLabelsArg({ agy_spend_cap: 'active', agy_managed: 'true' }),
     'agy_managed=true,agy_spend_cap=active'
   );
 
-  const commands = [];
-  const okRes = syncProjectGuardLabels({
-    gcloud: '/opt/homebrew/bin/gcloud',
+  // 1. 正常情境：先 GET 取得既有中英文自訂標籤與 etag -> 合併後 PATCH ?updateMask=labels -> 輪詢 LRO
+  const requests = [];
+  let pollCount = 0;
+  const okRes = await syncProjectGuardLabelsAsync({
     projectId: 'my-proj-1',
     labels: buildGuardLabelUpdates({ pulseGuard: 'paused' }),
-    execSyncImpl: (cmd) => {
-      commands.push(cmd);
-      return '';
+    accessToken: 'secret-token',
+    quotaProjectId: 'ctrl-proj',
+    pollIntervalMs: 0,
+    fetchImpl: async (url, init) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ url, method: init.method, headers: init.headers, body });
+      if (url === `${RESOURCE_MANAGER_API_BASE}/projects/my-proj-1` && init.method === 'GET') {
+        return createMockFetchResponse({
+          body: {
+            projectId: 'my-proj-1',
+            etag: 'etag-123',
+            labels: {
+              repo_host: 'github',
+              用途: '個人代理部署',
+              agy_spend_cap: 'active'
+            }
+          }
+        });
+      }
+      if (url === `${RESOURCE_MANAGER_API_BASE}/projects/my-proj-1?updateMask=labels` && init.method === 'PATCH') {
+        return createMockFetchResponse({ body: { name: 'operations/op-1', done: false } });
+      }
+      if (url === `${RESOURCE_MANAGER_API_BASE}/operations/op-1` && init.method === 'GET') {
+        pollCount += 1;
+        return createMockFetchResponse({ body: { name: 'operations/op-1', done: true } });
+      }
+      return createMockFetchResponse({ body: {} });
     },
     quiet: true
   });
-  assert.equal(okRes.ok, true);
-  assert.equal(
-    commands[0],
-    '/opt/homebrew/bin/gcloud projects update my-proj-1 --update-labels=agy_managed=true,agy_pulse_guard=paused --quiet'
-  );
 
-  // 防止命令注入字串進入 gcloud 指令
+  assert.equal(okRes.ok, true);
+  assert.equal(pollCount, 1);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[1].headers.Authorization, 'Bearer secret-token');
+  assert.equal(requests[1].headers['X-Goog-User-Project'], 'ctrl-proj');
+  assert.equal(requests[1].body.etag, 'etag-123');
+  assert.deepEqual(requests[1].body.labels, {
+    repo_host: 'github',
+    用途: '個人代理部署',
+    agy_spend_cap: 'active',
+    agy_managed: 'true',
+    agy_pulse_guard: 'paused'
+  });
+
+  // 2. 防止非法專案 ID 進入 API 請求
   let calledOnInvalid = 0;
-  const badProjRes = syncProjectGuardLabels({
-    gcloud: 'gcloud',
+  const badProjRes = await syncProjectGuardLabelsAsync({
     projectId: 'proj-a; rm -rf /',
     labels: { agy_managed: 'true' },
-    execSyncImpl: () => {
+    accessToken: 'secret-token',
+    fetchImpl: async () => {
       calledOnInvalid += 1;
-      return '';
+      return createMockFetchResponse();
     },
     quiet: true
   });
   assert.equal(badProjRes.ok, false);
   assert.equal(calledOnInvalid, 0);
 
-  // 模擬無 resourcemanager.projects.update 權限 -> 回傳 ok=false 但不拋例外
-  const permDeniedRes = syncProjectGuardLabels({
-    gcloud: 'gcloud',
+  // 3. 模擬無 resourcemanager.projects.update 權限 -> 回傳 ok=false 但不拋例外
+  const permDeniedRes = await syncProjectGuardLabelsAsync({
     projectId: 'proj-a',
     labels: buildGuardLabelUpdates({ spendCap: 'active' }),
-    execSyncImpl: () => {
-      const err = new Error('PERMISSION_DENIED');
-      err.stderr = Buffer.from('ERROR: (gcloud.projects.update) PERMISSION_DENIED: resourcemanager.projects.update');
-      throw err;
+    accessToken: 'secret-token',
+    fetchImpl: async (url, init) => {
+      if (init.method === 'GET') {
+        return createMockFetchResponse({ body: { labels: {} } });
+      }
+      return createMockFetchResponse({
+        ok: false,
+        status: 403,
+        body: { error: { status: 'PERMISSION_DENIED', message: 'resourcemanager.projects.update denied' } }
+      });
     },
     quiet: true
   });
   assert.equal(permDeniedRes.ok, false);
   assert.match(permDeniedRes.error, /PERMISSION_DENIED/);
+});
+
+test('syncProjectGuardLabels (同步介面): 透過 stdin 傳遞權杖呼叫 --sync-stdin，絕不把權杖放進命令列參數', () => {
+  let capturedArgs = null;
+  let capturedInput = '';
+  const res = syncProjectGuardLabels({
+    gcloud: '/opt/homebrew/bin/gcloud',
+    projectId: 'my-proj-1',
+    labels: buildGuardLabelUpdates({ budgetGuard: 'active' }),
+    quotaProjectId: 'ctrl-proj',
+    execSyncImpl: (cmd) => {
+      if (cmd.includes('auth print-access-token')) return 'secret-oauth-token\n';
+      return '';
+    },
+    execFileSyncImpl: (bin, args, opts) => {
+      capturedArgs = args;
+      capturedInput = opts.input;
+      return JSON.stringify({ ok: true, operationName: 'operations/op-sync' });
+    },
+    quiet: true
+  });
+
+  assert.equal(res.ok, true);
+  assert.ok(capturedArgs.includes('--sync-stdin'));
+  assert.equal(capturedArgs.join(' ').includes('secret-oauth-token'), false, '權杖絕不可出現在命令列參數');
+  const stdinPayload = JSON.parse(capturedInput);
+  assert.equal(stdinPayload.projectId, 'my-proj-1');
+  assert.equal(stdinPayload.accessToken, 'secret-oauth-token');
+  assert.equal(stdinPayload.quotaProjectId, 'ctrl-proj');
+  assert.deepEqual(stdinPayload.labels, { agy_managed: 'true', agy_budget_guard: 'active' });
 });
 
 test('parseProjectGuardLabels: 僅於至少一層為 active 時判定 isProtectedByLabels=true，lifted 與 paused 不計為生效保護', () => {

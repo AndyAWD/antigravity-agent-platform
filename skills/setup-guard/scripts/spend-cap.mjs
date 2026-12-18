@@ -11,7 +11,7 @@ import { parseProjectIdList } from './setup-killswitch.mjs';
 import {
   buildGuardLabelUpdates,
   deriveSpendCapLabelState,
-  syncProjectGuardLabels
+  syncProjectGuardLabelsAsync
 } from './project-labels.mjs';
 
 const BILLING_BUDGETS_API_BASE = 'https://billingbudgets.googleapis.com/v1';
@@ -749,11 +749,14 @@ export async function configureSpendCaps({
     if (projectMutated) {
       const nextSpendCapState = deriveSpendCapLabelState(simulatedBudgets, projectNumber);
       labelSyncs.push(
-        syncProjectGuardLabels({
+        await syncProjectGuardLabelsAsync({
           gcloud: ctx.gcloud,
           projectId: pid,
           labels: buildGuardLabelUpdates({ spendCap: nextSpendCapState }),
-          execSyncImpl: ctx.execSyncImpl
+          accessToken: ctx.accessToken,
+          quotaProjectId: ctx.quotaProjectId || pid,
+          execSyncImpl: ctx.execSyncImpl,
+          fetchImpl
         })
       );
     }
@@ -885,11 +888,14 @@ export async function liftSpendCaps({
     const projectNumber = ctx.projectNumbers.get(pid);
     const nextSpendCapState = deriveSpendCapLabelState(simulatedBudgets, projectNumber);
     labelSyncs.push(
-      syncProjectGuardLabels({
+      await syncProjectGuardLabelsAsync({
         gcloud: ctx.gcloud,
         projectId: pid,
         labels: buildGuardLabelUpdates({ spendCap: nextSpendCapState }),
-        execSyncImpl: ctx.execSyncImpl
+        accessToken: ctx.accessToken,
+        quotaProjectId: ctx.quotaProjectId || pid,
+        execSyncImpl: ctx.execSyncImpl,
+        fetchImpl
       })
     );
   }
@@ -1024,11 +1030,14 @@ export async function deleteSpendCaps({
     const projectNumber = ctx.projectNumbers.get(pid);
     const nextSpendCapState = deriveSpendCapLabelState(remainingBudgets, projectNumber);
     labelSyncs.push(
-      syncProjectGuardLabels({
+      await syncProjectGuardLabelsAsync({
         gcloud: ctx.gcloud,
         projectId: pid,
         labels: buildGuardLabelUpdates({ spendCap: nextSpendCapState }),
-        execSyncImpl: ctx.execSyncImpl
+        accessToken: ctx.accessToken,
+        quotaProjectId: ctx.quotaProjectId || pid,
+        execSyncImpl: ctx.execSyncImpl,
+        fetchImpl
       })
     );
   }

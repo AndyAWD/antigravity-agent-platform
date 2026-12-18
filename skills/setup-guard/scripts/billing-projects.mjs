@@ -17,7 +17,7 @@ import {
 } from './setup-killswitch.mjs';
 import { deleteSpendCaps } from './spend-cap.mjs';
 import { deleteMonitoringGuards } from './monitoring-guard.mjs';
-import { buildGuardLabelUpdates, syncProjectGuardLabels } from './project-labels.mjs';
+import { buildGuardLabelUpdates, syncProjectGuardLabelsAsync } from './project-labels.mjs';
 import { orderTargetProjectsForUnlink } from '../../../cloud-function/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -313,7 +313,7 @@ export function linkProjectsToBillingAccount({
 /**
  * 在斷開專案帳單前，清理該專案於此帳單下由本外掛管理的 90% 預算過濾、IAM 權限與熔斷函式
  */
-function cleanupNinetyPercentGuardForProjects({
+async function cleanupNinetyPercentGuardForProjects({
   gcloud,
   billingAccountId,
   quotaProjectId,
@@ -324,7 +324,9 @@ function cleanupNinetyPercentGuardForProjects({
   functionName,
   execSyncImpl,
   computeSourceHashImpl,
-  fsImpl
+  fsImpl,
+  fetchImpl,
+  syncProjectLabelsAsyncImpl
 }) {
   const summary = {
     ok: true,
@@ -525,12 +527,15 @@ function cleanupNinetyPercentGuardForProjects({
     }
   }
 
+  const syncLabelsFn = syncProjectLabelsAsyncImpl ?? syncProjectGuardLabelsAsync;
   for (const pid of cleanupProjectIds) {
-    syncProjectGuardLabels({
+    await syncLabelsFn({
       gcloud,
       projectId: pid,
       labels: buildGuardLabelUpdates({ budgetGuard: 'off' }),
-      execSyncImpl
+      quotaProjectId: quotaProjectId || pid,
+      execSyncImpl,
+      fetchImpl: fetchImpl ?? fetch
     });
   }
 
@@ -654,7 +659,7 @@ export async function unlinkProjectsFromBillingAccount({
       cleanupReport.monitoring = { ok: false, error: err?.message || String(err) };
     }
 
-    cleanupReport.ninetyPercent = cleanupNinetyPercentGuardForProjects({
+    cleanupReport.ninetyPercent = await cleanupNinetyPercentGuardForProjects({
       gcloud: base.gcloud,
       billingAccountId: resolvedBa,
       quotaProjectId,
@@ -665,7 +670,9 @@ export async function unlinkProjectsFromBillingAccount({
       functionName,
       execSyncImpl: base.execSyncImpl,
       computeSourceHashImpl,
-      fsImpl
+      fsImpl,
+      fetchImpl: deps.fetchImpl,
+      syncProjectLabelsAsyncImpl: deps.syncProjectLabelsAsyncImpl
     });
   }
 

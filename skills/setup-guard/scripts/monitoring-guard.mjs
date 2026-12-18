@@ -8,7 +8,7 @@ import {
   summarizeGcloudError
 } from './gcloud-utils.mjs';
 import { computeSourceHash, parseProjectIdList } from './setup-killswitch.mjs';
-import { buildGuardLabelUpdates, syncProjectGuardLabels } from './project-labels.mjs';
+import { buildGuardLabelUpdates, syncProjectGuardLabelsAsync } from './project-labels.mjs';
 
 const MONITORING_API_BASE = 'https://monitoring.googleapis.com/v3';
 
@@ -647,11 +647,14 @@ export async function setupMonitoringGuard({
       console.log(
         `✅ 專案 (${pid}) 1–3 分鐘脈搏斷電已就緒 (${policyAction})：詞元>${parsedTokenThreshold} / 429>${parsedRateThreshold}（每 ${normalizedAlignment}）-> ${fullTopic}`
       );
-      const labelSync = syncProjectGuardLabels({
+      const labelSync = await syncProjectGuardLabelsAsync({
         gcloud: ctx.gcloud,
         projectId: pid,
         labels: buildGuardLabelUpdates({ pulseGuard: 'active' }),
-        execSyncImpl: ctx.execSyncImpl
+        accessToken: ctx.accessToken,
+        quotaProjectId: pid,
+        execSyncImpl: ctx.execSyncImpl,
+        fetchImpl
       });
       results.push({
         projectId: pid,
@@ -753,11 +756,14 @@ export async function setMonitoringGuardsEnabled({ targetProjectIds = [], enable
         updated.push({ projectId: pid, name: p.name, enabled: Boolean(enabled) });
       }
       labelSyncs.push(
-        syncProjectGuardLabels({
+        await syncProjectGuardLabelsAsync({
           gcloud: ctx.gcloud,
           projectId: pid,
           labels: buildGuardLabelUpdates({ pulseGuard: enabled ? 'active' : 'paused' }),
-          execSyncImpl: ctx.execSyncImpl
+          accessToken: ctx.accessToken,
+          quotaProjectId: pid,
+          execSyncImpl: ctx.execSyncImpl,
+          fetchImpl
         })
       );
     } catch (err) {
@@ -809,11 +815,14 @@ export async function deleteMonitoringGuards({ targetProjectIds = [], deps = {} 
         deleted.push({ projectId: pid, name: p.name });
       }
       labelSyncs.push(
-        syncProjectGuardLabels({
+        await syncProjectGuardLabelsAsync({
           gcloud: ctx.gcloud,
           projectId: pid,
           labels: buildGuardLabelUpdates({ pulseGuard: 'off' }),
-          execSyncImpl: ctx.execSyncImpl
+          accessToken: ctx.accessToken,
+          quotaProjectId: pid,
+          execSyncImpl: ctx.execSyncImpl,
+          fetchImpl
         })
       );
     } catch (err) {

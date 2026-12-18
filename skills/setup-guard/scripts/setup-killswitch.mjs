@@ -791,7 +791,9 @@ export function setupKillSwitch({
         gcloud,
         projectId: pid,
         labels: buildGuardLabelUpdates({ managed: true }),
-        execSyncImpl
+        quotaProjectId: controlProjectId || pid,
+        execSyncImpl,
+        syncRestImpl: deps.syncProjectLabelsImpl
       });
     }
     console.log(
@@ -862,7 +864,9 @@ export function setupKillSwitch({
         gcloud,
         projectId: pid,
         labels: buildGuardLabelUpdates({ budgetGuard: 'active' }),
-        execSyncImpl
+        quotaProjectId: controlProjectId || pid,
+        execSyncImpl,
+        syncRestImpl: deps.syncProjectLabelsImpl
       });
     }
     const nextTargetSet = new Set(resolvedTargetProjectIds);
@@ -872,7 +876,9 @@ export function setupKillSwitch({
           gcloud,
           projectId: oldPid,
           labels: buildGuardLabelUpdates({ budgetGuard: 'off' }),
-          execSyncImpl
+          quotaProjectId: controlProjectId || oldPid,
+          execSyncImpl,
+          syncRestImpl: deps.syncProjectLabelsImpl
         });
       }
     }
@@ -1374,7 +1380,9 @@ export function resumeProjectsBilling({
         gcloud,
         projectId: pid,
         labels: buildGuardLabelUpdates({ budgetGuard: 'off' }),
-        execSyncImpl
+        quotaProjectId: billingQuotaProjectId || pid,
+        execSyncImpl,
+        syncRestImpl: deps.syncProjectLabelsImpl
       });
     }
   }

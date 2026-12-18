@@ -192,13 +192,13 @@ test('configureSpendCaps 端到端: 支援多專案 × 多服務新建與冪等�
   assert.equal(res.results[2].action, 'created');
   assert.equal(res.results[3].action, 'created');
 
-  const patchReq = requests.find((r) => r.method === 'PATCH');
+  const patchReq = requests.find((r) => r.method === 'PATCH' && r.url.includes('billingbudgets.googleapis.com'));
   assert.ok(patchReq);
   assert.equal(patchReq.headers['X-Goog-User-Project'], 'proj-a');
   assert.equal(patchReq.headers.Authorization, 'Bearer mock-token-secret');
   assert.deepEqual(patchReq.body.amount.specifiedAmount, { currencyCode: 'TWD', units: '500' });
 
-  const postReqs = requests.filter((r) => r.method === 'POST');
+  const postReqs = requests.filter((r) => r.method === 'POST' && r.url.includes('billingbudgets.googleapis.com'));
   assert.equal(postReqs.length, 3);
   assert.equal(postReqs[0].body.budgetFilter.calendarPeriod, 'MONTH');
   assert.equal(postReqs[0].body.budgetFilter.creditTypesTreatment, 'EXCLUDE_ALL_CREDITS');
@@ -257,7 +257,7 @@ test('configureSpendCaps 與 liftSpendCaps: 偵測 ENFORCED 鎖定時預設阻�
   });
   assert.equal(liftRes.ok, true);
   assert.deepEqual(liftRes.lifted, ['billingAccounts/01BA-111/budgets/cap-enforced']);
-  const liftPatch = liftCalls.find((c) => c.method === 'PATCH');
+  const liftPatch = liftCalls.find((c) => c.method === 'PATCH' && c.url.includes('billingbudgets.googleapis.com'));
   assert.match(liftPatch.url, /\?updateMask=spendCap\.inputState$/);
   assert.deepEqual(liftPatch.body, { spendCap: { inputState: 'AWAITING_NEXT_PERIOD' } });
 
@@ -280,7 +280,7 @@ test('configureSpendCaps 與 liftSpendCaps: 偵測 ENFORCED 鎖定時預設阻�
     })
   });
   assert.equal(forceRes.ok, true);
-  const patches = forceCalls.filter((c) => c.method === 'PATCH');
+  const patches = forceCalls.filter((c) => c.method === 'PATCH' && c.url.includes('billingbudgets.googleapis.com'));
   assert.equal(patches.length, 2);
   assert.deepEqual(patches[0].body, { spendCap: { inputState: 'AWAITING_NEXT_PERIOD' } });
   assert.deepEqual(patches[1].body.amount.specifiedAmount, { currencyCode: 'TWD', units: '1000' });
@@ -347,7 +347,9 @@ test('listSpendCaps 與 deleteSpendCaps: 正確分頁過濾並於 ENFORCED 狀�
     deps: createReadyDeps({
       execSyncImpl,
       fetchImpl: async (url, init) => {
-        delMethods.push(init.method);
+        if (url.includes('billingbudgets.googleapis.com')) {
+          delMethods.push(init.method);
+        }
         if (init.method === 'GET') {
           return createMockFetchResponse({
             body: {
@@ -371,9 +373,7 @@ test('listSpendCaps 與 deleteSpendCaps: 正確分頁過濾並於 ENFORCED 狀�
 });
 
 test('spend-cap 專案標籤同步: 新建寫 active、部分解除維持 active、全部解除寫 lifted、部分刪除寫剩餘狀態、全刪寫 off', async () => {
-  const gcloudCmds = [];
   const execSyncImpl = (cmd) => {
-    gcloudCmds.push(cmd);
     if (cmd.includes('billing projects describe proj-a')) {
       return JSON.stringify({ billingEnabled: true, billingAccountName: 'billingAccounts/01BA-111' });
     }
@@ -383,26 +383,39 @@ test('spend-cap 專案標籤同步: 新建寫 active、部分解除維持 active
     return '';
   };
 
-  // 1. 新建 Spend Cap -> agy_managed=true,agy_spend_cap=active
+  function makeFetchWithLabelCapture(budgetsBody, postBody = {}) {
+    const labelPatches = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes('cloudresourcemanager.googleapis.com')) {
+        if (init.method === 'GET') {
+          return createMockFetchResponse({ body: { labels: { custom_tag: 'keep-me' }, etag: 'e1' } });
+        }
+        if (init.method === 'PATCH') {
+          labelPatches.push({ url, body: JSON.parse(init.body) });
+          return createMockFetchResponse({ body: { done: true } });
+        }
+      }
+      if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: budgetsBody } });
+      return createMockFetchResponse({ body: postBody });
+    };
+    return { fetchImpl, labelPatches };
+  }
+
+  // 1. 新建 Spend Cap -> agy_managed=true, agy_spend_cap=active（且保留原有 custom_tag）
+  const step1 = makeFetchWithLabelCapture([], { name: 'billingAccounts/01BA-111/budgets/cap-v' });
   const createRes = await configureSpendCaps({
     targetProjectIds: ['proj-a'],
     services: 'vertex-ai',
     amount: '500',
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) => {
-        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: [] } });
-        return createMockFetchResponse({ body: { name: 'billingAccounts/01BA-111/budgets/cap-v' } });
-      }
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: step1.fetchImpl })
   });
   assert.equal(createRes.ok, true);
-  assert.ok(
-    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=active'))
-  );
+  assert.equal(step1.labelPatches.length, 1);
+  assert.equal(step1.labelPatches[0].body.labels.custom_tag, 'keep-me');
+  assert.equal(step1.labelPatches[0].body.labels.agy_managed, 'true');
+  assert.equal(step1.labelPatches[0].body.labels.agy_spend_cap, 'active');
 
   // 2. 專案同時有 vertex-ai 與 gemini-api，僅 --lift vertex-ai -> 因 gemini-api 仍生效，標籤應維持 active
-  gcloudCmds.length = 0;
   const twoCaps = [
     {
       name: 'billingAccounts/01BA-111/budgets/cap-v',
@@ -417,41 +430,25 @@ test('spend-cap 專案標籤同步: 新建寫 active、部分解除維持 active
       spendCap: { inputState: 'CONFIGURED', outputState: 'CONFIGURED' }
     }
   ];
+  const step2 = makeFetchWithLabelCapture(twoCaps);
   const partialLiftRes = await liftSpendCaps({
     targetProjectIds: ['proj-a'],
     services: 'vertex-ai',
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) => {
-        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: twoCaps } });
-        return createMockFetchResponse({ body: {} });
-      }
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: step2.fetchImpl })
   });
   assert.equal(partialLiftRes.ok, true);
-  assert.ok(
-    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=active'))
-  );
+  assert.equal(step2.labelPatches[0].body.labels.agy_spend_cap, 'active');
 
   // 3. 全部 --lift -> 所有 Spend Cap 皆為 AWAITING_NEXT_PERIOD，標籤應更新為 lifted
-  gcloudCmds.length = 0;
+  const step3 = makeFetchWithLabelCapture(twoCaps);
   const fullLiftRes = await liftSpendCaps({
     targetProjectIds: ['proj-a'],
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) => {
-        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: twoCaps } });
-        return createMockFetchResponse({ body: {} });
-      }
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: step3.fetchImpl })
   });
   assert.equal(fullLiftRes.ok, true);
-  assert.ok(
-    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=lifted'))
-  );
+  assert.equal(step3.labelPatches[0].body.labels.agy_spend_cap, 'lifted');
 
   // 4. 刪除 vertex-ai 後僅剩已 lifted 的 gemini-api -> 標籤應為 lifted；刪除最後一筆後 -> off
-  gcloudCmds.length = 0;
   const oneActiveOneLifted = [
     {
       name: 'billingAccounts/01BA-111/budgets/cap-v',
@@ -464,35 +461,20 @@ test('spend-cap 專案標籤同步: 新建寫 active、部分解除維持 active
       spendCap: { inputState: 'AWAITING_NEXT_PERIOD', outputState: 'AWAITING_NEXT_PERIOD' }
     }
   ];
+  const step4 = makeFetchWithLabelCapture(oneActiveOneLifted);
   const partialDelRes = await deleteSpendCaps({
     targetProjectIds: ['proj-a'],
     services: 'vertex-ai',
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) => {
-        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: oneActiveOneLifted } });
-        return createMockFetchResponse({ body: {} });
-      }
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: step4.fetchImpl })
   });
   assert.equal(partialDelRes.ok, true);
-  assert.ok(
-    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=lifted'))
-  );
+  assert.equal(step4.labelPatches[0].body.labels.agy_spend_cap, 'lifted');
 
-  gcloudCmds.length = 0;
+  const step5 = makeFetchWithLabelCapture(oneActiveOneLifted);
   const fullDelRes = await deleteSpendCaps({
     targetProjectIds: ['proj-a'],
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) => {
-        if (init.method === 'GET') return createMockFetchResponse({ body: { budgets: oneActiveOneLifted } });
-        return createMockFetchResponse({ body: {} });
-      }
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: step5.fetchImpl })
   });
   assert.equal(fullDelRes.ok, true);
-  assert.ok(
-    gcloudCmds.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_spend_cap=off'))
-  );
+  assert.equal(step5.labelPatches[0].body.labels.agy_spend_cap, 'off');
 });

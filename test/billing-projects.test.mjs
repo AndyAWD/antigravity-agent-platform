@@ -199,6 +199,10 @@ test('unlinkProjectsFromBillingAccount (--cleanup-guards 模式): 應於斷開�
         deleteMonitoringGuardsImpl: async ({ targetProjectIds }) => {
           events.push(`cleanup:monitoring:${targetProjectIds.join(',')}`);
           return { ok: true, deleted: [{ projectId: 'proj-app', name: 'pol-1' }] };
+        },
+        syncProjectLabelsAsyncImpl: async ({ projectId, labels }) => {
+          events.push(`cleanup:labels:${projectId}:${JSON.stringify(labels)}`);
+          return { ok: true };
         }
       }
     )
@@ -219,6 +223,6 @@ test('unlinkProjectsFromBillingAccount (--cleanup-guards 模式): 應於斷開�
   assert.ok(deleteFnIdx > deleteBudgetIdx);
   assert.ok(unlinkAppIdx > deleteFnIdx, '須先完成所有防護清理後才可斷開帳單');
   assert.ok(unlinkCtrlIdx > unlinkAppIdx, '控制專案必須排在最後斷開');
-  assert.ok(events.some((e) => e.includes('projects update proj-ctrl --update-labels=agy_budget_guard=off,agy_managed=true')));
-  assert.ok(events.some((e) => e.includes('projects update proj-app --update-labels=agy_budget_guard=off,agy_managed=true')));
+  assert.ok(events.some((e) => e.includes('cleanup:labels:proj-ctrl:') && e.includes('"agy_budget_guard":"off"')));
+  assert.ok(events.some((e) => e.includes('cleanup:labels:proj-app:') && e.includes('"agy_budget_guard":"off"')));
 });

@@ -301,6 +301,9 @@ test('listMonitoringGuards, setMonitoringGuardsEnabled 與 deleteMonitoringGuard
     deps: createReadyDeps({
       execSyncImpl,
       fetchImpl: async (url, init) => {
+        if (url.includes('cloudresourcemanager.googleapis.com')) {
+          return createMockFetchResponse({ body: { labels: {}, done: true } });
+        }
         if (init.method === 'GET') {
           return createMockFetchResponse({ body: { alertPolicies: samplePolicies } });
         }
@@ -324,6 +327,9 @@ test('listMonitoringGuards, setMonitoringGuardsEnabled 與 deleteMonitoringGuard
     deps: createReadyDeps({
       execSyncImpl,
       fetchImpl: async (url, init) => {
+        if (url.includes('cloudresourcemanager.googleapis.com')) {
+          return createMockFetchResponse({ body: { labels: {}, done: true } });
+        }
         if (init.method === 'GET') {
           return createMockFetchResponse({ body: { alertPolicies: samplePolicies } });
         }
@@ -338,9 +344,7 @@ test('listMonitoringGuards, setMonitoringGuardsEnabled 與 deleteMonitoringGuard
 });
 
 test('monitoring-guard 專案標籤同步: setup 寫 active、disable 寫 paused、enable 寫 active、delete 寫 off 且標籤失敗不阻斷主流程', async () => {
-  const events = [];
   const execSyncImpl = (cmd) => {
-    events.push(cmd);
     if (cmd.includes('auth print-access-token')) return 'mock-token\n';
     if (cmd.includes('functions describe')) {
       return JSON.stringify({
@@ -363,13 +367,19 @@ test('monitoring-guard 專案標籤同步: setup 寫 active、disable 寫 paused
     }
   ];
 
-  // 1. setup 成功應在建立警報後同步 agy_pulse_guard=active
+  // 1. setup 成功應在建立警報後透過 REST API v3 同步 agy_pulse_guard=active
+  const setupLabelPatches = [];
   const setupRes = await setupMonitoringGuard({
     targetProjectIds: ['proj-a'],
     controlProjectId: 'proj-a',
     deps: createReadyDeps({
       execSyncImpl,
       fetchImpl: async (url, init) => {
+        if (url.includes('cloudresourcemanager.googleapis.com')) {
+          if (init.method === 'GET') return createMockFetchResponse({ body: { labels: { env: 'dev' } } });
+          setupLabelPatches.push(JSON.parse(init.body));
+          return createMockFetchResponse({ body: { done: true } });
+        }
         if (url.includes('/notificationChannels') && init.method === 'GET') {
           return createMockFetchResponse({ body: { notificationChannels: [] } });
         }
@@ -385,78 +395,72 @@ test('monitoring-guard 專案標籤同步: setup 寫 active、disable 寫 paused
   });
   assert.equal(setupRes.ok, true);
   assert.equal(setupRes.results[0].labelSync.ok, true);
-  assert.ok(
-    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=active'))
-  );
+  assert.equal(setupLabelPatches.length, 1);
+  assert.deepEqual(setupLabelPatches[0].labels, {
+    env: 'dev',
+    agy_managed: 'true',
+    agy_pulse_guard: 'active'
+  });
 
   // 2. disable -> paused；enable -> active；delete -> off
-  events.length = 0;
+  function makePolicyFetch() {
+    const labelPatches = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes('cloudresourcemanager.googleapis.com')) {
+        if (init.method === 'GET') return createMockFetchResponse({ body: { labels: {} } });
+        labelPatches.push(JSON.parse(init.body));
+        return createMockFetchResponse({ body: { done: true } });
+      }
+      return init.method === 'GET'
+        ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
+        : createMockFetchResponse({ body: {} });
+    };
+    return { fetchImpl, labelPatches };
+  }
+
+  const dis = makePolicyFetch();
   const disableRes = await setMonitoringGuardsEnabled({
     targetProjectIds: ['proj-a'],
     enabled: false,
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) =>
-        init.method === 'GET'
-          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
-          : createMockFetchResponse({ body: {} })
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: dis.fetchImpl })
   });
   assert.equal(disableRes.ok, true);
-  assert.ok(
-    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=paused'))
-  );
+  assert.equal(dis.labelPatches[0].labels.agy_pulse_guard, 'paused');
 
-  events.length = 0;
+  const en = makePolicyFetch();
   const enableRes = await setMonitoringGuardsEnabled({
     targetProjectIds: ['proj-a'],
     enabled: true,
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) =>
-        init.method === 'GET'
-          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
-          : createMockFetchResponse({ body: {} })
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: en.fetchImpl })
   });
   assert.equal(enableRes.ok, true);
-  assert.ok(
-    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=active'))
-  );
+  assert.equal(en.labelPatches[0].labels.agy_pulse_guard, 'active');
 
-  events.length = 0;
+  const del = makePolicyFetch();
   const deleteRes = await deleteMonitoringGuards({
     targetProjectIds: ['proj-a'],
-    deps: createReadyDeps({
-      execSyncImpl,
-      fetchImpl: async (url, init) =>
-        init.method === 'GET'
-          ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
-          : createMockFetchResponse({ body: {} })
-    })
+    deps: createReadyDeps({ execSyncImpl, fetchImpl: del.fetchImpl })
   });
   assert.equal(deleteRes.ok, true);
-  assert.ok(
-    events.some((c) => c.includes('projects update proj-a --update-labels=agy_managed=true,agy_pulse_guard=off'))
-  );
+  assert.equal(del.labelPatches[0].labels.agy_pulse_guard, 'off');
 
-  // 3. projects update 失敗時不應阻斷主流程
+  // 3. Resource Manager PATCH 失敗時不應阻斷主流程
   const permDeniedRes = await deleteMonitoringGuards({
     targetProjectIds: ['proj-a'],
     deps: createReadyDeps({
-      execSyncImpl: (cmd) => {
-        if (cmd.includes('auth print-access-token')) return 'mock-token\n';
-        if (cmd.includes('projects update')) {
-          const err = new Error('PERMISSION_DENIED');
-          err.stderr = Buffer.from('ERROR: PERMISSION_DENIED');
-          throw err;
+      execSyncImpl,
+      fetchImpl: async (url, init) => {
+        if (url.includes('cloudresourcemanager.googleapis.com')) {
+          return createMockFetchResponse({
+            ok: false,
+            status: 403,
+            body: { error: { status: 'PERMISSION_DENIED', message: 'no update permission' } }
+          });
         }
-        return '';
-      },
-      fetchImpl: async (url, init) =>
-        init.method === 'GET'
+        return init.method === 'GET'
           ? createMockFetchResponse({ body: { alertPolicies: managedPolicies } })
-          : createMockFetchResponse({ body: {} })
+          : createMockFetchResponse({ body: {} });
+      }
     })
   });
   assert.equal(permDeniedRes.ok, true);
