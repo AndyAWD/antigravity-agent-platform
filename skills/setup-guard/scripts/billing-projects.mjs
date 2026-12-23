@@ -17,6 +17,7 @@ import {
 } from './setup-killswitch.mjs';
 import { deleteSpendCaps } from './spend-cap.mjs';
 import { deleteMonitoringGuards } from './monitoring-guard.mjs';
+import { resetVertexQuotaCaps } from './quota-guard.mjs';
 import { buildGuardLabelUpdates, syncProjectGuardLabelsAsync } from './project-labels.mjs';
 import { orderTargetProjectsForUnlink } from '../../../cloud-function/index.js';
 
@@ -573,6 +574,7 @@ export async function unlinkProjectsFromBillingAccount({
     .replace(/^billingAccounts\//, '');
   const deleteSpendCapsImpl = deps.deleteSpendCapsImpl ?? deleteSpendCaps;
   const deleteMonitoringGuardsImpl = deps.deleteMonitoringGuardsImpl ?? deleteMonitoringGuards;
+  const resetVertexQuotaCapsImpl = deps.resetVertexQuotaCapsImpl ?? resetVertexQuotaCaps;
   const computeSourceHashImpl = deps.computeSourceHashImpl ?? computeSourceHash;
   const fsImpl = deps.fsImpl ?? fs;
 
@@ -622,6 +624,7 @@ export async function unlinkProjectsFromBillingAccount({
     requested: Boolean(cleanupGuards),
     spendCap: null,
     monitoring: null,
+    quotaGuard: null,
     ninetyPercent: null
   };
 
@@ -657,6 +660,15 @@ export async function unlinkProjectsFromBillingAccount({
       });
     } catch (err) {
       cleanupReport.monitoring = { ok: false, error: err?.message || String(err) };
+    }
+
+    try {
+      cleanupReport.quotaGuard = await resetVertexQuotaCapsImpl({
+        targetProjectIds: cleanupTargets,
+        deps
+      });
+    } catch (err) {
+      cleanupReport.quotaGuard = { ok: false, error: err?.message || String(err) };
     }
 
     cleanupReport.ninetyPercent = await cleanupNinetyPercentGuardForProjects({

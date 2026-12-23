@@ -200,6 +200,10 @@ test('unlinkProjectsFromBillingAccount (--cleanup-guards 模式): 應於斷開�
           events.push(`cleanup:monitoring:${targetProjectIds.join(',')}`);
           return { ok: true, deleted: [{ projectId: 'proj-app', name: 'pol-1' }] };
         },
+        resetVertexQuotaCapsImpl: async ({ targetProjectIds }) => {
+          events.push(`cleanup:quota:${targetProjectIds.join(',')}`);
+          return { ok: true, reset: [{ projectId: 'proj-app', quotaId: 'eval-rpm' }] };
+        },
         syncProjectLabelsAsyncImpl: async ({ projectId, labels }) => {
           events.push(`cleanup:labels:${projectId}:${JSON.stringify(labels)}`);
           return { ok: true };
@@ -213,13 +217,15 @@ test('unlinkProjectsFromBillingAccount (--cleanup-guards 模式): 應於斷開�
 
   const spendCapIdx = events.findIndex((e) => e.startsWith('cleanup:spend-cap:'));
   const monitoringIdx = events.findIndex((e) => e.startsWith('cleanup:monitoring:'));
+  const quotaIdx = events.findIndex((e) => e.startsWith('cleanup:quota:'));
   const deleteBudgetIdx = events.findIndex((e) => e.includes('billing budgets delete b-all'));
   const deleteFnIdx = events.findIndex((e) => e.includes('functions delete billing-kill-switch-fn'));
   const unlinkAppIdx = events.findIndex((e) => e.includes('billing projects unlink proj-app'));
   const unlinkCtrlIdx = events.findIndex((e) => e.includes('billing projects unlink proj-ctrl'));
 
   assert.ok(spendCapIdx >= 0 && monitoringIdx > spendCapIdx);
-  assert.ok(deleteBudgetIdx > monitoringIdx);
+  assert.ok(quotaIdx > monitoringIdx);
+  assert.ok(deleteBudgetIdx > quotaIdx);
   assert.ok(deleteFnIdx > deleteBudgetIdx);
   assert.ok(unlinkAppIdx > deleteFnIdx, '須先完成所有防護清理後才可斷開帳單');
   assert.ok(unlinkCtrlIdx > unlinkAppIdx, '控制專案必須排在最後斷開');

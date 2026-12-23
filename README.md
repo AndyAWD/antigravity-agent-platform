@@ -30,7 +30,8 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
   - **Cross-Day All-Service Backstop — 90% Credit Cloud Kill Switch (`setup-killswitch.mjs`, supports `--deploy-function-only`)**:
     - Automatically discovers projects linked to the same Cloud Billing Account and detects `currencyCode`. Prompts via `ask_question` to choose target project(s), pick desired cloud guard layers, and confirm custom amounts (never hardcoding preset amounts) and windows (`custom` / `--start-date` or `month`).
     - Deploys the shared Cloud Billing Budget (`exclude-all-credits` + `--filter-projects`), Cloud Pub/Sub, and `billing-kill-switch-fn` (Node.js 22 ES Modules handling Billing Budget alerts and Cloud Monitoring Schema 1.2 incidents, while recognizing Cost Anomaly Detection notifications as log-only without unlinking), automatically binds required IAM roles (`roles/billing.projectManager`, `roles/browser`, `roles/billing.viewer`), and verifies via `--dry-run-test`.
-  - **Orthogonal Three-Layer Project Label Sync (`project-labels.mjs`)**: Calls the Cloud Resource Manager REST API v3 directly (no `gcloud alpha` required) to read existing labels and `etag`, merge `agy_managed`, `agy_spend_cap`, `agy_pulse_guard`, and `agy_budget_guard` without overwriting user-defined labels, and supports standalone CLI backfill.
+  - **Real-Time Hard Brake — Vertex AI Quota Cap (`quota-guard.mjs`)**: Calls the Cloud Quotas REST API v1 directly (no `gcloud beta` required, without `X-Goog-User-Project`) to lower `aiplatform.googleapis.com` RPM/TPM caps immediately (`balanced` / `strict` presets, `--validate-only`, `--list`, `--list-infos`, and safe `--reset` restoring only plugin-managed preferences). Note: Dynamic Shared Quota (DSQ) models have no static per-project cap, so combine with cloud spend guards.
+  - **Orthogonal Project Label Sync (`project-labels.mjs`)**: Calls the Cloud Resource Manager REST API v3 directly (no `gcloud alpha` required) to read existing labels and `etag`, merge `agy_managed`, `agy_spend_cap`, `agy_pulse_guard`, `agy_budget_guard`, and `agy_quota_guard` without overwriting user-defined labels, and supports standalone CLI backfill (`quota_guard` alone does not mark a project as billing-protected).
 - **Four-Layer Unified Cost Defense (Portable Across Machines, Closing Billing Latency Gaps)**:
   - **Single Policy Source (`scripts/cost-guard-policy.mjs`)**: Centralizes payload thresholds, always-on cloud resource patterns, high-cost AI APIs, and quota console URL builders across pre-check, hooks, and project auditing.
   - **Unprotected Project Detection, Quota & Cost Anomaly Links (`check-env.mjs`)**: Computes billing-enabled projects under the same Billing Account without any active cloud guard layer (`Spend Cap` / Pulse / 90% Budget) (`unprotectedBillingProjects`), emits direct Vertex AI Quota Console URLs (`quotaConsoleUrls`), and outputs the Cloud Billing Cost Anomaly Detection dashboard URL (`anomalyConsoleUrl`).
@@ -96,6 +97,7 @@ antigravity-agent-platform/
 │           ├── install-gcloud.mjs
 │           ├── monitoring-guard.mjs
 │           ├── project-labels.mjs
+│           ├── quota-guard.mjs
 │           ├── setup-killswitch.mjs
 │           └── spend-cap.mjs
 ├── cloud-function/
@@ -111,6 +113,7 @@ antigravity-agent-platform/
 │   ├── kill-switch.test.mjs
 │   ├── monitoring-guard.test.mjs
 │   ├── project-labels.test.mjs
+│   ├── quota-guard.test.mjs
 │   └── spend-cap.test.mjs
 ├── README.md
 └── README.zh-TW.md
@@ -138,8 +141,8 @@ Once installed, trigger capabilities using natural language prompts or slash com
      - **Stage 1 (Single-Select)**: Choose the target Cloud Billing Account.
      - **Stage 2 (Multi-Select)**: Choose one or more actions for that Billing Account: (1) Full setup with this skill, (2) Link projects to this Billing Account, (3) Unlink projects from this Billing Account (if 0 projects are linked and only Action 1 is chosen, automatically guides linking projects first).
      - **Stage 3 (Adaptive Multi-Select)**: Dynamically prompts for projects to unlink (including an option to clean up existing cost guards via `--cleanup-guards`), projects to link (with billing-risk confirmation), and/or projects & guard layers for full setup (never hardcoding preset amount options).
-  4. **Safe Ordered Execution & API Enablement**: Executes in safe order—unlink (`billing-projects.mjs --unlink`) → link (`billing-projects.mjs --link`) → full setup (API enablement, `spend-cap.mjs`, `monitoring-guard.mjs`, `setup-killswitch.mjs`, `project-labels.mjs` REST label sync, or guard removal).
-  5. **Dry-Run Verification, Quotas/Anomalies & Connection Check**: Supports `--dry-run-test`, lifting enforced Spend Caps (`--lift`), pausing Monitoring pulse alerts (`--disable`), and billing resume (`--resume-billing`), while providing direct Vertex AI Quota and Cost Anomaly Detection Console links.
+  4. **Safe Ordered Execution & API Enablement**: Executes in safe order—unlink (`billing-projects.mjs --unlink`) → link (`billing-projects.mjs --link`) → full setup (API enablement, `spend-cap.mjs`, `monitoring-guard.mjs`, `quota-guard.mjs`, `setup-killswitch.mjs`, `project-labels.mjs` REST label sync, or guard removal).
+  5. **Dry-Run Verification, Quotas/Anomalies & Connection Check**: Supports `--dry-run-test`, lifting enforced Spend Caps (`--lift`), pausing Monitoring pulse alerts (`--disable`), validating/resetting Vertex AI quota caps (`quota-guard.mjs --validate-only` / `--reset`), and billing resume (`--resume-billing`), while providing direct Vertex AI Quota and Cost Anomaly Detection Console links.
 
 - **Arguments**:
   - No required arguments. Launch `/setup-guard` (or `/antigravity-agent-platform:setup-guard`) directly to start the interactive wizard.

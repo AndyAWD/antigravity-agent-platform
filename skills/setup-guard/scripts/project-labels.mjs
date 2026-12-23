@@ -22,7 +22,8 @@ export const PROJECT_LABEL_KEYS = Object.freeze({
   managed: 'agy_managed',
   spendCap: 'agy_spend_cap',
   pulseGuard: 'agy_pulse_guard',
-  budgetGuard: 'agy_budget_guard'
+  budgetGuard: 'agy_budget_guard',
+  quotaGuard: 'agy_quota_guard'
 });
 
 /**
@@ -30,12 +31,14 @@ export const PROJECT_LABEL_KEYS = Object.freeze({
  * - spendCap: active（生效中）/ lifted（當月解除鎖定，下月自動恢復）/ off（已刪除或停用）
  * - pulseGuard: active（生效中）/ paused（手動暫停，須手動重啟）/ off（已刪除或停用）
  * - budgetGuard: active（生效中）/ off（已解除或停用）
+ * - quotaGuard: active（生效中）/ off（已還原或停用；單獨啟用不計入費用熔斷完整保護）
  */
 export const PROJECT_LABEL_VALUES = Object.freeze({
   managed: Object.freeze(['true']),
   spendCap: Object.freeze(['active', 'lifted', 'off']),
   pulseGuard: Object.freeze(['active', 'paused', 'off']),
-  budgetGuard: Object.freeze(['active', 'off'])
+  budgetGuard: Object.freeze(['active', 'off']),
+  quotaGuard: Object.freeze(['active', 'off'])
 });
 
 const GCP_LABEL_KEY_RE = /^[a-z][a-z0-9_-]{0,62}$/;
@@ -46,7 +49,8 @@ const KEY_ALLOWED_VALUES = Object.freeze({
   [PROJECT_LABEL_KEYS.managed]: new Set(PROJECT_LABEL_VALUES.managed),
   [PROJECT_LABEL_KEYS.spendCap]: new Set(PROJECT_LABEL_VALUES.spendCap),
   [PROJECT_LABEL_KEYS.pulseGuard]: new Set(PROJECT_LABEL_VALUES.pulseGuard),
-  [PROJECT_LABEL_KEYS.budgetGuard]: new Set(PROJECT_LABEL_VALUES.budgetGuard)
+  [PROJECT_LABEL_KEYS.budgetGuard]: new Set(PROJECT_LABEL_VALUES.budgetGuard),
+  [PROJECT_LABEL_KEYS.quotaGuard]: new Set(PROJECT_LABEL_VALUES.quotaGuard)
 });
 
 /**
@@ -56,7 +60,8 @@ export function buildGuardLabelUpdates({
   managed = true,
   spendCap = '',
   pulseGuard = '',
-  budgetGuard = ''
+  budgetGuard = '',
+  quotaGuard = ''
 } = {}) {
   const updates = {};
 
@@ -71,6 +76,9 @@ export function buildGuardLabelUpdates({
   }
   if (budgetGuard !== undefined && budgetGuard !== null && String(budgetGuard).trim() !== '') {
     updates[PROJECT_LABEL_KEYS.budgetGuard] = String(budgetGuard).trim().toLowerCase();
+  }
+  if (quotaGuard !== undefined && quotaGuard !== null && String(quotaGuard).trim() !== '') {
+    updates[PROJECT_LABEL_KEYS.quotaGuard] = String(quotaGuard).trim().toLowerCase();
   }
 
   return validateProjectLabelUpdates(updates);
@@ -404,20 +412,26 @@ export function parseProjectGuardLabels(rawLabels = {}) {
   const spendCap = normalizeKnownLabelValue(labels[PROJECT_LABEL_KEYS.spendCap], PROJECT_LABEL_VALUES.spendCap);
   const pulseGuard = normalizeKnownLabelValue(labels[PROJECT_LABEL_KEYS.pulseGuard], PROJECT_LABEL_VALUES.pulseGuard);
   const budgetGuard = normalizeKnownLabelValue(labels[PROJECT_LABEL_KEYS.budgetGuard], PROJECT_LABEL_VALUES.budgetGuard);
+  const quotaGuard = normalizeKnownLabelValue(labels[PROJECT_LABEL_KEYS.quotaGuard], PROJECT_LABEL_VALUES.quotaGuard);
 
   const activeLayers = [];
   if (spendCap === 'active') activeLayers.push('spend_cap');
   if (pulseGuard === 'active') activeLayers.push('pulse_guard');
   if (budgetGuard === 'active') activeLayers.push('budget_guard');
+  if (quotaGuard === 'active') activeLayers.push('quota_guard');
+
+  // 完整防刷卡保護僅計算費用防護層（Spend Cap / 脈搏斷電 / 90% 預算）；單獨設定配額上限不等同具備帳單停損
+  const isProtectedByLabels = spendCap === 'active' || pulseGuard === 'active' || budgetGuard === 'active';
 
   return {
     managed,
     spendCap,
     pulseGuard,
     budgetGuard,
+    quotaGuard,
     activeLayers,
-    isProtectedByLabels: activeLayers.length > 0,
-    hasAnyGuardLabel: Boolean(managed || spendCap || pulseGuard || budgetGuard)
+    isProtectedByLabels,
+    hasAnyGuardLabel: Boolean(managed || spendCap || pulseGuard || budgetGuard || quotaGuard)
   };
 }
 
@@ -484,6 +498,7 @@ export async function runProjectLabelsCli(argv = process.argv.slice(2), deps = {
   let spendCap = '';
   let pulseGuard = '';
   let budgetGuard = '';
+  let quotaGuard = '';
   let quotaProjectId = '';
   let jsonOutput = false;
 
@@ -501,6 +516,8 @@ export async function runProjectLabelsCli(argv = process.argv.slice(2), deps = {
       pulseGuard = arg.slice('--pulse-guard='.length).trim();
     } else if (arg.startsWith('--budget-guard=')) {
       budgetGuard = arg.slice('--budget-guard='.length).trim();
+    } else if (arg.startsWith('--quota-guard=')) {
+      quotaGuard = arg.slice('--quota-guard='.length).trim();
     } else if (arg.startsWith('--quota-project=')) {
       quotaProjectId = arg.slice('--quota-project='.length).trim();
     } else if (arg === '--json') {
@@ -510,7 +527,7 @@ export async function runProjectLabelsCli(argv = process.argv.slice(2), deps = {
 
   const uniqueTargets = [...new Set(targets)];
   if (uniqueTargets.length === 0) {
-    console.error('❌ 請傳入 --target-projects=<P1>,<P2> 與至少一項狀態旗標（--spend-cap / --pulse-guard / --budget-guard）。');
+    console.error('❌ 請傳入 --target-projects=<P1>,<P2> 與至少一項狀態旗標（--spend-cap / --pulse-guard / --budget-guard / --quota-guard）。');
     return false;
   }
 
@@ -530,7 +547,7 @@ export async function runProjectLabelsCli(argv = process.argv.slice(2), deps = {
 
   let labels;
   try {
-    labels = buildGuardLabelUpdates({ managed: true, spendCap, pulseGuard, budgetGuard });
+    labels = buildGuardLabelUpdates({ managed: true, spendCap, pulseGuard, budgetGuard, quotaGuard });
   } catch (err) {
     console.error(`❌ 標籤參數無效：${err.message}`);
     return false;

@@ -30,7 +30,8 @@ agy plugin install https://github.com/AndyAWD/antigravity-agent-platform
   - **慢警報總兜底 — 90% 抵免額雲端自動熔斷（`setup-killswitch.mjs`，支援多專案共用與 `--deploy-function-only`）**：
     - 自動偵測同帳單帳戶下之專案清單與帳單帳戶綁定幣別（`currencyCode`），透過 `ask_question` 互動選擇目標專案、防護層、自訂金額（嚴禁硬編碼預設金額）與計算區間（預設 `custom` 自動套用 `--start-date` 排除歷史已用抵免額，亦支援 `month` 月度重置）。
     - 一鍵完成 Cloud Billing 共用預算快訊（強制啟用 `exclude-all-credits` 與 `--filter-projects`）、Cloud Pub/Sub 主題、Cloud Run 函式（`billing-kill-switch-fn`，Node.js 22 ES Modules，相容 Budget 警報與 Cloud Monitoring Schema 1.2，並辨識 Cost Anomaly Detection 通知僅記錄日誌不誤拔帳單）部署，並**自動綁定身分與存取權管理（Identity and Access Management）權限**（`roles/billing.projectManager`、`roles/browser`、`roles/billing.viewer`）與 `--dry-run-test` 安全演練。
-  - **正交三層專案標籤同步（`project-labels.mjs`）**：直接呼叫 Cloud Resource Manager REST 應用程式介面 v3（免安裝 `gcloud alpha` 元件），先讀取既有標籤與 `etag` 再合併寫回 `agy_managed`、`agy_spend_cap`、`agy_pulse_guard`、`agy_budget_guard`，完整保留專案原有自訂標籤，並支援獨立命令列補標。
+  - **即時硬煞車 — Vertex AI 配額上限（`quota-guard.mjs`）**：直接呼叫 Cloud Quotas REST 應用程式介面 v1（免裝 `gcloud beta` 元件，且不送 `X-Goog-User-Project` 標頭），提供 `balanced` / `strict` 預設組合下調 `aiplatform.googleapis.com` 每分鐘請求／詞元上限，並支援 `--validate-only`、`--list`、`--list-infos` 與僅還原受管項目之 `--reset`（Dynamic Shared Quota 模型無靜態上限，須搭配雲端費用防護層聯防）。
+  - **正交專案標籤同步（`project-labels.mjs`）**：直接呼叫 Cloud Resource Manager REST 應用程式介面 v3（免安裝 `gcloud alpha` 元件），先讀取既有標籤與 `etag` 再合併寫回 `agy_managed`、`agy_spend_cap`、`agy_pulse_guard`、`agy_budget_guard`、`agy_quota_guard`，完整保留專案原有自訂標籤，並支援獨立命令列補標（僅啟用 `agy_quota_guard` 不計為具備費用熔斷完整保護）。
 - **四層全方位費用防呆聯防（跨電腦自動生效，補齊雲端預算延遲盲區）**：
   - **共用政策核心（`scripts/cost-guard-policy.mjs`）**：統一維護體積門檻、高單價 API 與常駐基礎設施規則，串連預檢、即時掛鉤與專案掃描。
   - **同帳單裸奔專案偵測、配額與費用異常偵測指引（`check-env.mjs`）**：自動比對同帳單帳戶下已啟用帳單但未啟用任何雲端防護層（Spend Cap／脈搏斷電／90% 預算）之專案（`unprotectedBillingProjects`），並輸出各專案 Vertex AI 配額頁面直達連結（`quotaConsoleUrls`）與 Cloud Billing 費用異常偵測（Cost Anomaly Detection）儀表板連結（`anomalyConsoleUrl`）。
@@ -96,6 +97,7 @@ antigravity-agent-platform/
 │           ├── install-gcloud.mjs
 │           ├── monitoring-guard.mjs
 │           ├── project-labels.mjs
+│           ├── quota-guard.mjs
 │           ├── setup-killswitch.mjs
 │           └── spend-cap.mjs
 ├── cloud-function/
@@ -111,6 +113,7 @@ antigravity-agent-platform/
 │   ├── kill-switch.test.mjs
 │   ├── monitoring-guard.test.mjs
 │   ├── project-labels.test.mjs
+│   ├── quota-guard.test.mjs
 │   └── spend-cap.test.mjs
 ├── README.md
 └── README.zh-TW.md
@@ -138,8 +141,8 @@ antigravity-agent-platform/
      - **第一次對話（單選）**：選擇本次要設定或管理的 Google Cloud 帳單帳戶。
      - **第二次對話（可複選）**：針對選定帳單帳戶複選欲執行的項目：（1）使用本技能進行全面設定、（2）此帳單帳戶要連線的專案、（3）此帳單帳戶要斷開的專案（若帳單帳戶為 0 個已連線專案卻單選項目 1，會自動引導先連線專案）。
      - **第三次對話（依選擇調整）**：依第二次勾選動態多選要斷開（含「是否同步清理既有防刷卡保護設定 `--cleanup-guards`」選項）、要連線（含計費風險確認）或要全面設定的目標專案與防護層，並在金額輸入階段嚴禁列出硬編碼預設金額。
-  4. **依安全順序套用與雲端服務啟用**：依「先斷開（`billing-projects.mjs --unlink`）→ 再連線（`billing-projects.mjs --link`）→ 最後全面設定（啟用服務、`spend-cap.mjs`、`monitoring-guard.mjs`、`setup-killswitch.mjs`、`project-labels.mjs` 標籤同步或解除既有防護）」順序執行。
-  5. **安全演練、配額／異常偵測與連線驗證**：支援 `--dry-run-test` 演練、一鍵解除 `Spend Cap` 鎖定（`--lift`）、暫停脈搏斷電（`--disable`）與重啟帳單（`--resume-billing`），並提供 Vertex AI 配額頁與費用異常偵測儀表板直達連結。
+  4. **依安全順序套用與雲端服務啟用**：依「先斷開（`billing-projects.mjs --unlink`）→ 再連線（`billing-projects.mjs --link`）→ 最後全面設定（啟用服務、`spend-cap.mjs`、`monitoring-guard.mjs`、`quota-guard.mjs`、`setup-killswitch.mjs`、`project-labels.mjs` 標籤同步或解除既有防護）」順序執行。
+  5. **安全演練、配額／異常偵測與連線驗證**：支援 `--dry-run-test` 演練、一鍵解除 `Spend Cap` 鎖定（`--lift`）、暫停脈搏斷電（`--disable`）、預檢／重設 Vertex AI 配額硬煞車（`quota-guard.mjs --validate-only` / `--reset`）與重啟帳單（`--resume-billing`），並提供 Vertex AI 配額頁與費用異常偵測儀表板直達連結。
 
 - **參數說明**：
   - 無需強制參數，直接輸入 `/setup-guard`（或 `/antigravity-agent-platform:setup-guard`）即可啟動互動式引導流程。

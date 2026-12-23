@@ -614,6 +614,7 @@ test('checkEnv 情境 H: 應依據 GCP 專案標籤識別 Spend Cap / 脈搏 / 9
         { projectId: 'proj-pulse-only', billingEnabled: true },
         { projectId: 'proj-lifted-only', billingEnabled: true },
         { projectId: 'proj-paused-only', billingEnabled: true },
+        { projectId: 'proj-quota-only', billingEnabled: true },
         { projectId: 'proj-naked', billingEnabled: true }
       ]);
     }
@@ -626,6 +627,7 @@ test('checkEnv 情境 H: 應依據 GCP 專案標籤識別 Spend Cap / 脈搏 / 9
         { projectId: 'proj-pulse-only', labels: { agy_managed: 'true', agy_pulse_guard: 'active' } },
         { projectId: 'proj-lifted-only', labels: { agy_managed: 'true', agy_spend_cap: 'lifted' } },
         { projectId: 'proj-paused-only', labels: { agy_managed: 'true', agy_pulse_guard: 'paused' } },
+        { projectId: 'proj-quota-only', labels: { agy_managed: 'true', agy_quota_guard: 'active' } },
         { projectId: 'proj-naked', labels: {} }
       ]);
     }
@@ -646,8 +648,8 @@ test('checkEnv 情境 H: 應依據 GCP 專案標籤識別 Spend Cap / 脈搏 / 9
   assert.equal(res.killSwitchFunctionDeployed, false);
   // 即使未部署 90% 熔斷函式，僅設 Spend Cap 或脈搏的專案也應判定為受保護
   assert.deepEqual(res.protectedProjects, ['proj-spend-only', 'proj-pulse-only']);
-  // lifted 與 paused 與全未設定的專案皆不具生效中防護，應歸入未保護名單
-  assert.deepEqual(res.unprotectedBillingProjects, ['proj-lifted-only', 'proj-paused-only', 'proj-naked']);
+  // lifted、paused、僅配額限制（無費用防護層）與全未設定的專案皆應歸入未保護名單
+  assert.deepEqual(res.unprotectedBillingProjects, ['proj-lifted-only', 'proj-paused-only', 'proj-quota-only', 'proj-naked']);
 
   assert.equal(res.projectGuardStatus['proj-spend-only'].protected, true);
   assert.deepEqual(res.projectGuardStatus['proj-spend-only'].activeLayers, ['spend_cap']);
@@ -657,6 +659,9 @@ test('checkEnv 情境 H: 應依據 GCP 專案標籤識別 Spend Cap / 脈搏 / 9
   assert.equal(res.projectGuardStatus['proj-lifted-only'].protected, false);
   assert.equal(res.projectGuardStatus['proj-paused-only'].pulseGuard, 'paused');
   assert.equal(res.projectGuardStatus['proj-paused-only'].protected, false);
+  assert.equal(res.projectGuardStatus['proj-quota-only'].quotaGuard, 'active');
+  assert.deepEqual(res.projectGuardStatus['proj-quota-only'].activeLayers, ['quota_guard']);
+  assert.equal(res.projectGuardStatus['proj-quota-only'].protected, false);
 
   assert.ok(
     res.checkWarnings.some(

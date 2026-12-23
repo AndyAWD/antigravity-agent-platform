@@ -1,6 +1,6 @@
 ---
 name: setup-guard
-description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 macOS)，以帳單帳戶為核心提供三段式互動設定流程（選擇帳單帳戶 → 複選全面設定／連線專案／斷開專案 → 依選擇調整與選配防護清理），涵蓋 Agent Platform 認證、三層雲端防刷卡（Spend Cap、Cloud Monitoring 1–3 分鐘脈搏斷電、90% 抵免額熔斷）、Vertex AI 配額與費用異常偵測。當使用者輸入 /antigravity-agent-platform:setup-guard 或要求設定 Agent Platform、管理帳單帳戶連線／斷開專案、設定或解除防刷卡保護時觸發。
+description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 macOS)，以帳單帳戶為核心提供三段式互動設定流程（選擇帳單帳戶 → 複選全面設定／連線專案／斷開專案 → 依選擇調整與選配防護清理），涵蓋 Agent Platform 認證、Vertex AI 配額硬煞車（Cloud Quotas REST API v1）、三層雲端防刷卡（Spend Cap、Cloud Monitoring 1–3 分鐘脈搏斷電、90% 抵免額熔斷）與費用異常偵測。當使用者輸入 /antigravity-agent-platform:setup-guard 或要求設定 Agent Platform、管理帳單帳戶連線／斷開專案、設定或解除防刷卡保護與配額上限時觸發。
 ---
 
 # Agent Platform Setup & Billing Account Guard
@@ -9,6 +9,7 @@ description: 智慧偵測並協助安裝/綁定 gcloud CLI (支援 Windows 與 m
 1. **快警報 2 — 官方原生消費上限（`Spend Cap`）**：免部署函式，達預估毛額 100% 時數分鐘內暫停超額服務（Vertex AI / Gemini API / Cloud Run / Cloud Run functions）新請求，不刪資料、每月重置。
 2. **快警報 1 — `Cloud Monitoring` 1–3 分鐘脈搏斷電**：監控 5 分鐘 Vertex AI 詞元暴衝與 HTTP `429` 風暴，1–3 分鐘內透過 Pub/Sub 精準拔除失控專案帳單。
 3. **慢警報總兜底 — 90% 抵免額雲端自動熔斷**：追蹤多專案共用抵免額池與全部 GCP 服務累計用量，達 90% 批次解除受保護專案帳單。
+4. **即時硬煞車 — Vertex AI 配額上限（`quota-guard.mjs`）**：透過 Cloud Quotas REST API v1（免裝 `gcloud beta`）下調 `aiplatform.googleapis.com` 每分鐘請求與詞元上限，超限當下回傳 `HTTP 429` 拒收。
 
 ## ⚠️ References 參照指引
 - [`references/install-gcloud.md`](references/install-gcloud.md) — 跨平台安裝與認證詳細指令
@@ -142,7 +143,8 @@ gcloud auth application-default login --project=<PROJECT_ID>
       "(Recommended) Google 官方原生消費上限（Spend Cap）— 數分鐘內自動暫停超額服務新請求（免部署函式）",
       "Cloud Monitoring 1–3 分鐘脈搏斷電 — 詞元暴衝或 HTTP 429 風暴時拔除該專案帳單（需部署熔斷函式）",
       "90% 抵免額雲端預算熔斷 — 追蹤多專案共用抵免額池與全部 GCP 服務跨日兜底（需部署熔斷函式）",
-      "解除既有防護 — 解除 Spend Cap 鎖定、暫停／刪除脈搏斷電，或取消 90% 熔斷自費繼續執行"
+      "Vertex AI 配額硬煞車（Quota Cap）— 下調 aiplatform.googleapis.com 每分鐘請求／詞元上限，超限當下回傳 429 拒收（免裝 beta 元件）",
+      "解除既有防護 — 解除 Spend Cap 鎖定、暫停／刪除脈搏斷電、重設 Vertex AI 配額硬煞車，或取消 90% 熔斷自費繼續執行"
     ]
   }
   ```
@@ -157,8 +159,10 @@ gcloud auth application-default login --project=<PROJECT_ID>
 - **勾選 90% 抵免額預算熔斷**：
   1. 剩餘可用抵免額總金額（`is_multi_select: false`）：題幹引導於自訂輸入欄輸入純數字；選項：`["我還不清楚抵免額總額，請先指引我至 Google Cloud 控制台查詢", "略過 90% 雲端自動熔斷預算"]`。
   2. 計算週期（`is_multi_select: false`）：選項：`["(Recommended) 從今日起算 (custom / --start-date) — 排除過去已用完之歷史抵免額", "每月重置 (month) — 每月 1 號歸零重算"]`。
+- **勾選 Vertex AI 配額硬煞車（Quota Cap）**：
+  - 門檻組合（`is_multi_select: false`，註明不寫死模型版本、全區域生效、自訂值或 `--region` 可於自訂輸入欄填寫，且提醒採用 Dynamic Shared Quota（DSQ）之模型不套用靜態上限）：選項：`["(Recommended) 預設安全模式 (balanced) — eval 60 / online-pred 120 / gen 60 RPM、input 500k TPM", "個人嚴格防爆 (strict) — eval 30 / online-pred 60 / gen 30 RPM、input 250k TPM"]`。
 - **勾選解除既有防護**：
-  1. 解除動作（`is_multi_select: true`）：`["(Recommended) 重啟專案帳單並取消 90% 雲端熔斷（自費繼續）", "解除 Spend Cap 當月鎖定（AWAITING_NEXT_PERIOD）", "暫停或刪除 Cloud Monitoring 脈搏斷電警報"]`。
+  1. 解除動作（`is_multi_select: true`）：`["(Recommended) 重啟專案帳單並取消 90% 雲端熔斷（自費繼續）", "解除 Spend Cap 當月鎖定（AWAITING_NEXT_PERIOD）", "暫停或刪除 Cloud Monitoring 脈搏斷電警報", "重設 Vertex AI 配額硬煞車回預設值（quota-guard.mjs --reset）"]`。
   2. **自費風險確認（強制單選）**：`question: "請確認您已知悉：解除保護或重新連結帳單後，所選專案若超過剩餘抵免額將直接由綁定帳單帳戶自費扣款，是否繼續執行？"`；選項：`["(Recommended) 確認已知悉自費風險，立即執行", "取消操作，維持現有保護"]`。
 
 ---
@@ -212,15 +216,22 @@ node skills/setup-guard/scripts/billing-projects.mjs --link --billing-account=<B
    node skills/setup-guard/scripts/monitoring-guard.mjs --target-projects=<P1>,<P2> --control-project=<CONTROL_PROJECT_ID> --token-threshold=<2000000> --rate-limit-threshold=<50>
    ```
    （暫停用 `--disable`、重啟用 `--enable`、刪除用 `--delete`。）
-5. **執行解除既有防護**（僅於使用者確認自費風險後執行）：
+5. **設定 Vertex AI 配額硬煞車（Quota Cap）**（若勾選；先 `--validate-only` 預檢再正式套用）：
+   ```bash
+   node skills/setup-guard/scripts/quota-guard.mjs --target-projects=<P1>,<P2> --preset=<balanced|strict> --validate-only
+   node skills/setup-guard/scripts/quota-guard.mjs --target-projects=<P1>,<P2> --preset=<balanced|strict>
+   ```
+   （檢視受管配額用 `--list`、查可調定義用 `--list-infos`、還原預設用 `--reset`；可加 `--region=<REGION>` 或單項覆寫如 `--eval-rpm=60`。）
+6. **執行解除既有防護**（僅於使用者確認自費風險後執行）：
    - 解除 Spend Cap：`spend-cap.mjs --lift --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2>`
    - 暫停／刪除脈搏斷電：`monitoring-guard.mjs --disable --target-projects=<P1>,<P2>`（或 `--delete`）
+   - 重設 Vertex AI 配額硬煞車：`quota-guard.mjs --reset --target-projects=<P1>,<P2>`
    - 重啟帳單並取消 90% 熔斷：`setup-killswitch.mjs --resume-billing --billing-account=<BILLING_ACCOUNT_ID> --target-projects=<P1>,<P2> --control-project=<CONTROL_PROJECT_ID>`
 
 ---
 
 ### 步驟 6：補齊配額上限、費用異常偵測、切換專案與完成提醒
-1. **Vertex AI 配額硬煞車（RPM / TPM）**：列出 `check-env.mjs` 的 `quotaConsoleUrls`，引導於 Console 篩選 `aiplatform.googleapis.com` 調降每分鐘請求與詞元上限（CLI `gcloud quotas` 指令見 [`references/billing-guard.md`](references/billing-guard.md)）。
+1. **Vertex AI 配額硬煞車（RPM / TPM）**：可透過 `skills/setup-guard/scripts/quota-guard.mjs`（Cloud Quotas REST API v1，免裝 `beta` 元件）自動設定與還原；同時列出 `check-env.mjs` 的 `quotaConsoleUrls`，供於網頁檢視或調整 DSQ／單模型細節（詳見 [`references/billing-guard.md`](references/billing-guard.md)）。
 2. **費用異常偵測（Cost Anomaly Detection）**：列出 `anomalyConsoleUrl`（`https://console.cloud.google.com/billing/<BILLING_ACCOUNT_ID>/anomalies`），引導檢查「各服務（早期信號）」之 Vertex AI / Gemini API 異常（20–40 分鐘）並於 `Manage anomalies` 確認通知開啟。
 3. **應用程式層級護欄**：提醒於評估／批次腳本落實最大酬載檢查（追蹤檔 `<= 100 KB`、單工具 `<= 24,000` 字元）、嚴格重試上限（`<= 3` 次＋有上限指數退避），並禁止重試 `400`/`401`/`403`/`BILLING_DISABLED`/硬配額等不可重試限制。
 4. **裸奔專案與 Antigravity 切換**：若 `unprotectedBillingProjects` 非空，提醒納管或於本流程選擇「3. 斷開專案」；`agy` CLI 可用 `/logout` 或 `agy --project <PROJECT_ID>` 切換，Antigravity 2.0 桌面版／IDE 直接於專案選擇器選取受保護專案即可。

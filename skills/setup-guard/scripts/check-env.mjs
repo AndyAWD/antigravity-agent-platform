@@ -77,7 +77,7 @@ export function checkEnv({ targetProject = '', billingAccountId = '', deps = {} 
     creditCheckNote:
       'Google Cloud API 未開放查詢促銷抵免額 (Promotional Credits) 餘額。請依三段式流程：先單選帳單帳戶、再多選欲執行的帳單操作（全面設定／連線專案／斷開專案），設定 90% 預算或 Spend Cap 前須詢問使用者自訂金額，嚴禁硬編碼預設金額。',
     costGuardReminder:
-      '雲端防護支援三層自由組合：官方原生 Spend Cap（數分鐘暫停指定服務新請求；不中斷進行中請求且有短暫回報延遲，建議預留安全緩衝）、Cloud Monitoring 脈搏斷電（1–3 分鐘詞元／429 暴衝拔除專案帳單）與 90% 預算熔斷（跨日全服務兜底）；另請搭配 quotaConsoleUrls 調降 Vertex AI API 每分鐘請求／詞元配額上限、檢視 anomalyConsoleUrl 確認費用異常偵測與通知已啟用並清理未保護專案帳單，本機並已自動啟用 SessionStart 靜默成本掃描與 PreToolUse 費用安檢門。',
+      '雲端防護支援三層自由組合：官方原生 Spend Cap（數分鐘暫停指定服務新請求；不中斷進行中請求且有短暫回報延遲，建議預留安全緩衝）、Cloud Monitoring 脈搏斷電（1–3 分鐘詞元／429 暴衝拔除專案帳單）與 90% 預算熔斷（跨日全服務兜底）；另可透過 quota-guard.mjs（Cloud Quotas REST API v1）或 quotaConsoleUrls 下調 Vertex AI API 每分鐘請求／詞元配額上限、檢視 anomalyConsoleUrl 確認費用異常偵測與通知已啟用並清理未保護專案帳單，本機並已自動啟用 SessionStart 靜默成本掃描與 PreToolUse 費用安檢門。',
     recommendation: ''
   };
 
@@ -401,6 +401,7 @@ export function checkEnv({ targetProject = '', billingAccountId = '', deps = {} 
       spendCap: parsed.spendCap,
       pulseGuard: parsed.pulseGuard,
       budgetGuard: parsed.budgetGuard,
+      quotaGuard: parsed.quotaGuard,
       activeLayers: parsed.activeLayers,
       protectedByKillSwitchFn,
       protected: isProtected

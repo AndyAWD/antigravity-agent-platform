@@ -13,7 +13,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **本機 1：開工自動靜默掃描** | `hooks.json` (`SessionStart`) ＋ `scripts/cost-audit.mjs` | **對話啟動時自動執行** | 既有專案內成本地雷（超肥追蹤檔、託管評估、過高重試／QPS／併發、無上限重試迴圈與不可重試錯誤重試、無上限工具傾倒、常駐部署、高單價 API、未 mock 測試） | 0 風險完全靜默；有風險時注入精簡清單提醒 | 純靜態啟發式比對，含時間預算上限防止大型儲存庫卡頓 |
 | **本機 2：事前安檢門** | `hooks.json` (`PreToolUse`) ＋ `scripts/cost-guard-hook.mjs` | **0 秒（送出／寫檔前）** | 常駐部署、無上限 `bq`、超肥追蹤檔、高單價 AI API、`>=3` 次 429 斷路、評估過高 QPS／併發／重試、危險設定與無上限重試程式碼寫入 | `deny` 或 `force_ask` | 僅攔截經由 Antigravity 執行之工具呼叫 |
-| **雲端 0：配額硬煞車** | `check-env.mjs`（`quotaConsoleUrls`）＋ GCP Quota / Cloud Quotas | **0 毫秒（超限拒收）** | `Vertex AI API`（`aiplatform.googleapis.com`）每分鐘請求數（RPM）與每分鐘詞元數（TPM） | 回傳 `429` 不計費 | 需至 GCP Console 或以 `gcloud quotas preferences create` 下調上限；執行端不得對硬配額上限無限重試 |
+| **雲端 0：配額硬煞車** | `quota-guard.mjs`（Cloud Quotas REST API v1）＋ `check-env.mjs`（`quotaConsoleUrls`） | **0 毫秒（超限拒收）** | `Vertex AI API`（`aiplatform.googleapis.com`）每分鐘請求數（RPM）與每分鐘輸入詞元數（TPM） | 回傳 `429` 不計費 | 採 GA REST API（免裝 `gcloud beta`）；DSQ 模型無靜態上限，需搭配 `Spend Cap`／脈搏斷電／90% 預算聯防；執行端不得對硬配額無限重試 |
 | **雲端 A（快警報 2）：官方原生消費上限** | `spend-cap.mjs`（Cloud Billing Budgets REST API v1） | **數分鐘內**（快速毛額估算，非零毫秒） | 單專案 × 單服務（Vertex AI / Agent Platform、Gemini API、Cloud Run、Cloud Run functions） | 預估毛額達 100% 時自動暫停該服務新請求，**不刪資料、不影響其他服務**，每月自動重置 | 僅支援 4 服務、僅月週期、僅 Google 直營標準帳單帳戶；**不會中斷進行中請求（in-flight requests）且有短暫用量回報延遲，建議設於可承受上限以下預留緩衝**；觸發後 `ENFORCED` 狀態鎖定不可直接改金額 |
 | **雲端 B（快警報 1）：1–3 分鐘脈搏斷電** | `monitoring-guard.mjs` ＋ `billing-kill-switch-fn` | **1–3 分鐘** | 目標專案之 Vertex AI 詞元暴衝 ＋ HTTP `429` 風暴 | 發布 Monitoring v1.2 `open` 事件至 Pub/Sub，精準拔除**該失控專案**帳單 | 正常重度合法批次可能觸發誤拔（可隨時 `--disable`）；Alerting Policy 官方預告最快 2027/09/01 起微額計費 |
 | **雲端 C（慢警報兜底）：90% 抵免額熔斷** | `setup-killswitch.mjs` ＋ `billing-kill-switch-fn` | 數十分鐘至數小時 | **多專案共用抵免額池 ＋ 全部 GCP 服務**（支援 `custom` 起算日或 `month`） | 批次解除全部受保護專案帳單關聯（控制專案壓軸解綁） | 具計費遙測延遲，不防短時間瞬爆 |
@@ -51,13 +51,35 @@
 ## 2.5 雲端 0 與雲端 D：Vertex AI 配額上限（Quota）與費用異常偵測（Cost Anomaly Detection）
 
 ### A. 調降 Vertex AI 服務配額上限（RPM / TPM 即時硬煞車）
-當需要比預算更嚴格的即時用量上限時，應將 `Vertex AI API`（`aiplatform.googleapis.com`）的每分鐘請求數（RPM）與每分鐘詞元數（TPM）下調至個人或團隊可承受範圍：
-1. **Google Cloud Console 路徑**：開啟 `check-env.mjs` 提供的 `quotaConsoleUrls`（`https://console.cloud.google.com/iam-admin/quotas?project=<PROJECT_ID>`）→ 在篩選列選擇 **Service: `aiplatform.googleapis.com`** → 搜尋每分鐘請求或詞元配額（例如 `generate_content_requests_per_minute` 或對應模型配額）→ 勾選後點選 **Edit Quotas** 調低上限。
-2. **透過 `gcloud quotas` 指令（Cloud Quotas API）查詢與調降**：
+當需要比預算更嚴格的即時用量上限時，應將 `Vertex AI API`（`aiplatform.googleapis.com`）的每分鐘請求數（RPM）與每分鐘輸入詞元數（TPM）下調至個人或團隊可承受範圍。
+> ℹ️ **DSQ 限制說明**：採用 Dynamic Shared Quota（DSQ）之 Vertex AI 模型不套用靜態專案上限；配額硬煞車主要針對具靜態上限之計量端點（如評估、線上預測及支援配額控管之 `GenerateContent` 端點）即時回傳 `HTTP 429` 阻擋，請務必搭配 `Spend Cap`、脈搏斷電與 90% 預算聯防。
+
+1. **推薦：透過本外掛 `quota-guard.mjs`（Cloud Quotas REST API v1，免裝 `gcloud beta`）**：
+   腳本預設**不傳送 `X-Goog-User-Project` 標頭**（對應 gcloud 官方 `DisableUserProjectQuota`），即使專案目前尚未綁定帳單也能查詢與預檢；預設禁止意外調高上限，並透過 `quotaConfig.annotations` 標記受管偏好以利精準還原。
    ```bash
-   gcloud services enable cloudquotas.googleapis.com --project=<PROJECT_ID>
-   gcloud quotas info list --service=aiplatform.googleapis.com --project=<PROJECT_ID>
-   gcloud quotas preferences create \
+   # 查詢專案可調整之 Vertex AI 配額定義（預設限制 50 筆）
+   node skills/setup-guard/scripts/quota-guard.mjs --list-infos --target-projects=<PROJECT_ID>
+
+   # 先以 validateOnly 預檢，不實際變更 GCP 狀態
+   node skills/setup-guard/scripts/quota-guard.mjs --target-projects=<PROJECT_ID> --preset=balanced --validate-only
+
+   # 正式套用預設組合（balanced 或 strict；可選 --region=<REGION> 或單項覆寫如 --eval-rpm=60）
+   node skills/setup-guard/scripts/quota-guard.mjs --target-projects=<PROJECT_ID> --preset=balanced
+
+   # 檢視受管 QuotaPreference（加 --all 可含外部自建項目）
+   node skills/setup-guard/scripts/quota-guard.mjs --list --target-projects=<PROJECT_ID>
+
+   # 僅還原本外掛受管項目回原預設值（不動使用者自建偏好）
+   node skills/setup-guard/scripts/quota-guard.mjs --reset --target-projects=<PROJECT_ID>
+   ```
+   預設組合（套用全區域與全模型維度，不寫死特定模型版本）：
+   - `balanced`（預設推薦）：`eval-rpm=60`、`online-pred-rpm=120`、`gen-rpm=60`、`gen-input-tpm=500000`、`global-gen-rpm=60`、`global-gen-input-tpm=500000`
+   - `strict`（個人嚴格防爆）：`eval-rpm=30`、`online-pred-rpm=60`、`gen-rpm=30`、`gen-input-tpm=250000`、`global-gen-rpm=30`、`global-gen-input-tpm=250000`
+2. **Google Cloud Console 路徑（檢視或調整單模型／DSQ 細節）**：開啟 `check-env.mjs` 提供的 `quotaConsoleUrls`（`https://console.cloud.google.com/iam-admin/quotas?project=<PROJECT_ID>`）→ 在篩選列選擇 **Service: `aiplatform.googleapis.com`** → 搜尋目標配額 → 勾選後點選 **Edit Quotas** 調低上限。
+3. **手動使用 gcloud CLI（注意僅位於 `beta` 軌道，需已安裝 `beta` 元件）**：
+   ```bash
+   gcloud beta quotas info list --service=aiplatform.googleapis.com --project=<PROJECT_ID> --limit=20
+   gcloud beta quotas preferences create \
      --service=aiplatform.googleapis.com \
      --quota-id=<QUOTA_ID> \
      --preferred-value=<LOWER_LIMIT> \
@@ -65,7 +87,7 @@
      --allow-high-percentage-quota-decrease \
      --project=<PROJECT_ID>
    ```
-   （調降配額屬於減少上限操作，通常會立即生效；需具備 `Quota Administrator` 或 `Cloud Quotas Admin` 權限。）
+   （需具備 `Quota Administrator` 或 `Cloud Quotas Admin` 權限。）
 
 ### B. 啟用並檢視 Cloud Billing 費用異常偵測（Cost Anomaly Detection）
 1. **儀表板直達網址**：開啟 `check-env.mjs` 輸出的 `anomalyConsoleUrl`（`https://console.cloud.google.com/billing/<BILLING_ACCOUNT_ID>/anomalies`），或於 Console 導覽至 **帳單（Billing）> 費用管理（Cost management）> 異常狀況（Anomalies）**。
@@ -171,6 +193,10 @@ node skills/setup-guard/scripts/setup-killswitch.mjs --control-project=<CONTROL_
   node skills/setup-guard/scripts/monitoring-guard.mjs --disable --target-projects=<PROJECT_1>,<PROJECT_2>
   node skills/setup-guard/scripts/monitoring-guard.mjs --enable --target-projects=<PROJECT_1>,<PROJECT_2>
   node skills/setup-guard/scripts/monitoring-guard.mjs --delete --target-projects=<PROJECT_1>,<PROJECT_2>
+  ```
+* **重設 Vertex AI 配額硬煞車回原預設值**（僅還原本外掛受管偏好，不動使用者自建偏好）：
+  ```bash
+  node skills/setup-guard/scripts/quota-guard.mjs --reset --target-projects=<PROJECT_1>,<PROJECT_2>
   ```
 * **僅重新連結帳單（保留原 90% 熔斷保護）**：
   ```bash

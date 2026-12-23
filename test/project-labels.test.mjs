@@ -41,6 +41,14 @@ test('buildGuardLabelUpdates 與 validateProjectLabelUpdates: 應嚴格區分三
     agy_managed: 'true',
     agy_budget_guard: 'off'
   });
+  assert.deepEqual(buildGuardLabelUpdates({ quotaGuard: 'active' }), {
+    agy_managed: 'true',
+    agy_quota_guard: 'active'
+  });
+  assert.deepEqual(buildGuardLabelUpdates({ quotaGuard: 'off' }), {
+    agy_managed: 'true',
+    agy_quota_guard: 'off'
+  });
   assert.deepEqual(buildGuardLabelUpdates({ managed: true }), {
     agy_managed: 'true'
   });
@@ -49,12 +57,15 @@ test('buildGuardLabelUpdates 與 validateProjectLabelUpdates: 應嚴格區分三
   assert.throws(() => buildGuardLabelUpdates({ spendCap: 'paused' }), /Unsupported value/);
   assert.throws(() => buildGuardLabelUpdates({ pulseGuard: 'lifted' }), /Unsupported value/);
   assert.throws(() => buildGuardLabelUpdates({ budgetGuard: 'paused' }), /Unsupported value/);
+  assert.throws(() => buildGuardLabelUpdates({ quotaGuard: 'paused' }), /Unsupported value/);
   assert.throws(() => validateProjectLabelUpdates({ '1invalid': 'true' }), /Invalid GCP project label key/);
   assert.throws(() => validateProjectLabelUpdates({ agy_managed: 'yes' }), /Unsupported value/);
   assert.deepEqual(PROJECT_LABEL_VALUES.spendCap, ['active', 'lifted', 'off']);
   assert.deepEqual(PROJECT_LABEL_VALUES.pulseGuard, ['active', 'paused', 'off']);
   assert.deepEqual(PROJECT_LABEL_VALUES.budgetGuard, ['active', 'off']);
+  assert.deepEqual(PROJECT_LABEL_VALUES.quotaGuard, ['active', 'off']);
   assert.equal(PROJECT_LABEL_KEYS.managed, 'agy_managed');
+  assert.equal(PROJECT_LABEL_KEYS.quotaGuard, 'agy_quota_guard');
 });
 
 test('formatUpdateLabelsArg 與 syncProjectGuardLabelsAsync: 應經 REST API v3 先讀後合併保留既有自訂標籤、處理 LRO 並於權限失敗時非阻斷降級', async () => {
@@ -211,6 +222,16 @@ test('parseProjectGuardLabels: 僅於至少一層為 active 時判定 isProtecte
   assert.equal(emptyOrInvalid.spendCap, '');
   assert.equal(emptyOrInvalid.isProtectedByLabels, false);
   assert.equal(emptyOrInvalid.hasAnyGuardLabel, false);
+
+  // 僅設定 agy_quota_guard=active 時，activeLayers 含 quota_guard，但不視為具備帳單費用熔斷保護
+  const quotaOnly = parseProjectGuardLabels({
+    agy_managed: 'true',
+    agy_quota_guard: 'active'
+  });
+  assert.equal(quotaOnly.quotaGuard, 'active');
+  assert.deepEqual(quotaOnly.activeLayers, ['quota_guard']);
+  assert.equal(quotaOnly.isProtectedByLabels, false);
+  assert.equal(quotaOnly.hasAnyGuardLabel, true);
 });
 
 test('deriveSpendCapLabelState: 應精準處理多服務部分解除、全數解除、ENFORCED 與全數刪除', () => {
