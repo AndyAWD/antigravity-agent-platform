@@ -703,6 +703,7 @@ export async function configureSpendCaps({
             body: {
               name: existing.name,
               displayName: payload.displayName,
+              budgetFilter: payload.budgetFilter,
               amount: payload.amount,
               thresholdRules: payload.thresholdRules,
               notificationsRule: payload.notificationsRule,
@@ -848,7 +849,10 @@ export async function liftSpendCaps({
 
   for (const b of candidates) {
     const bProjects = b?.budgetFilter?.projects || [];
-    if (b?.spendCap?.inputState === 'AWAITING_NEXT_PERIOD' && b?.spendCap?.outputState !== 'ENFORCED') {
+    if (
+      (b?.spendCap?.inputState === 'AWAITING_NEXT_PERIOD' || b?.spendCap?.outputState === 'AWAITING_NEXT_PERIOD') &&
+      b?.spendCap?.outputState !== 'ENFORCED'
+    ) {
       console.log(`ℹ️ ${b.displayName || b.name} 已處於 AWAITING_NEXT_PERIOD 狀態，無需重複解除。`);
       skipped.push(b.name);
       for (const pFilter of bProjects) {

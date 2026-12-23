@@ -197,6 +197,13 @@ test('configureSpendCaps 端到端: 支援多專案 × 多服務新建與冪等�
   assert.equal(patchReq.headers['X-Goog-User-Project'], 'proj-a');
   assert.equal(patchReq.headers.Authorization, 'Bearer mock-token-secret');
   assert.deepEqual(patchReq.body.amount.specifiedAmount, { currencyCode: 'TWD', units: '500' });
+  assert.deepEqual(patchReq.body.budgetFilter, {
+    projects: ['projects/111'],
+    services: ['services/C7E2-9256-1C43'],
+    calendarPeriod: 'MONTH',
+    creditTypesTreatment: 'EXCLUDE_ALL_CREDITS'
+  });
+  assert.equal(patchReq.body.notificationsRule.enableProjectLevelRecipients, true);
 
   const postReqs = requests.filter((r) => r.method === 'POST' && r.url.includes('billingbudgets.googleapis.com'));
   assert.equal(postReqs.length, 3);
